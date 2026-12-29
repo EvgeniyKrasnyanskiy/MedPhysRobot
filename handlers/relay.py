@@ -9,7 +9,7 @@ from typing import List
 from utils.config import ADMIN_GROUP_ID
 from utils.db import save_mapping, get_user_by_forwarded, is_banned, is_muted, get_admin_msg_id, get_user_reply_msg, \
     save_reply_mapping
-from utils.logger import get_logger
+from utils.logger import format_user_log, get_logger
 from utils.sender import send_content_to_group, shift_entities, utf16_len
 
 router = Router()
@@ -237,7 +237,7 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
                         sent = await bot.send_media_group(chat_id=ADMIN_GROUP_ID, media=media)
                         for s_msg, orig_msg in zip(sent, grp):
                             save_mapping(s_msg.message_id, user.id, orig_msg.message_id)
-                        logger.info(f"[RELAY] Альбом ({cat}, {len(media)} шт.) от {user.id} ({user.full_name})")
+                        logger.info(f"[RELAY] Альбом ({cat}, {len(media)} шт.) от {format_user_log(user)}")
                     else:
                         for msg in grp:
                             sent_list = await relay_content(msg, bot, header_html=header_html if is_first_group else "")
@@ -263,6 +263,7 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
             )
             save_mapping(intro.message_id, user.id, message.message_id)
             save_mapping(forwarded.message_id, user.id, message.message_id)
+            logger.info(f"[RELAY] Пересланное сообщение от {format_user_log(user)}")
 
         # 📦 Всё остальное (единичные сообщения)
         else:
@@ -270,7 +271,7 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
             if sent_list:
                 for s_msg in sent_list:
                     save_mapping(s_msg.message_id, user.id, message.message_id)
-                logger.info(f"[RELAY] Контент от {user.id} ({user.full_name})")
+                logger.info(f"[RELAY] Контент от {format_user_log(user)}")
 
         await message.answer("✅ Ваше сообщение получено!")
 
@@ -315,7 +316,7 @@ async def handle_group_reply(message: Message, bot: Bot, album: list[Message] = 
                             save_reply_mapping(admin_msg_id=a_msg.message_id,
                                                user_id=user_id,
                                                user_msg_id=s_msg.message_id)
-                        logger.info(f"[RELAY] Ответ-альбом ({cat}, {len(media)} шт.) отправлен пользователю {user_id}")
+                        logger.info(f"[RELAY] Ответ-альбом ({cat}, {len(media)} шт.) отправлен пользователю user_id={user_id}")
                     else:
                         for msg in grp:
                             sent_msg = await send_single_reply_to_user(bot, user_id, msg)
@@ -338,7 +339,7 @@ async def handle_group_reply(message: Message, bot: Bot, album: list[Message] = 
                 save_reply_mapping(admin_msg_id=message.message_id,
                                    user_id=user_id,
                                    user_msg_id=sent.message_id)
-            logger.info(f"[RELAY] Ответ отправлен пользователю {user_id}")
+            logger.info(f"[RELAY] Ответ отправлен пользователю user_id={user_id}")
 
     except Exception as e:
         logger.error(f"[RELAY] Ошибка пересылки ответа: {e}")
@@ -394,7 +395,7 @@ async def handle_edited_private_message(message: Message, bot: Bot):
         else:
             logger.warning(f"[RELAY] Не удалось обновить сообщение от {user.id}: нет text/caption")
             return
-        logger.info(f"[RELAY] Обновлено сообщение от {user.id}")
+        logger.info(f"[RELAY] Обновлено сообщение от {format_user_log(user)}")
     except TelegramBadRequest as e:
         if "message is not modified" in str(e).lower():
             logger.debug(f"[RELAY] Сообщение от {user.id} не изменилось (message is not modified)")
@@ -438,7 +439,7 @@ async def handle_admin_edit(message: Message, bot: Bot):
         else:
             logger.warning(f"[RELAY] Не удалось обновить ответ для {user_id}: нет text/caption")
             return
-        logger.info(f"[RELAY] Редактированный ответ обновлён для пользователя {user_id}")
+        logger.info(f"[RELAY] Редактированный ответ обновлён для пользователя user_id={user_id}")
     except TelegramBadRequest as e:
         if "message is not modified" in str(e).lower():
             logger.debug(f"[RELAY] Ответ для {user_id} не изменился (message is not modified)")

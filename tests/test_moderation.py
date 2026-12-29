@@ -256,3 +256,61 @@ async def test_send_to_pro_group_edit_text_success():
     assert "✅ Сообщение в PRO-группе успешно отредактировано" in message.reply.call_args[0][0]
 
 
+@pytest.mark.asyncio
+async def test_log_channel_cards_include_profile_and_disable_preview(monkeypatch):
+    from aiogram.types import LinkPreviewOptions
+    from handlers import moderation
+
+    monkeypatch.setattr(moderation, "LOG_CHANNEL_ID", -100555)
+    monkeypatch.setattr(moderation, "MEDPHYSPRO_CHANNEL_USERNAME", "MedPhysProChannel")
+    monkeypatch.setattr(moderation, "resolve_topic_id_by_keywords", lambda m: 24852)
+    monkeypatch.setattr(
+        moderation,
+        "send_content_to_group",
+        AsyncMock(return_value=[MagicMock(message_id=321)]),
+    )
+
+    bot = AsyncMock(spec=Bot)
+    admin = User(id=123, is_bot=False, first_name="Super", last_name="Admin", username="admin_u")
+    reply_message = MagicMock(
+        spec=Message,
+        message_id=555,
+        photo=None,
+        video=None,
+        document=None,
+        audio=None,
+        animation=None,
+        html_text="<b>Post</b>",
+        content_type="text",
+    )
+    msg = MagicMock(spec=Message, reply_to_message=reply_message, bot=bot, from_user=admin)
+    msg.reply = AsyncMock()
+
+    # 1. send_to_channel (send mode)
+    await moderation.send_to_channel(msg, "")
+    ch_kwargs = bot.send_message.call_args[1]
+    assert ch_kwargs["chat_id"] == -100555
+    assert ch_kwargs["link_preview_options"] == LinkPreviewOptions(is_disabled=True)
+    assert '<a href="tg://user?id=123">Super Admin</a>' in ch_kwargs["text"]
+    assert "(@admin_u)" in ch_kwargs["text"]
+    assert "<code>123</code>" in ch_kwargs["text"]
+    assert '<a href="https://t.me/MedPhysProChannel/321">ID 321</a>' in ch_kwargs["text"]
+
+    # 2. send_to_pro_group (send mode)
+    bot.send_message.reset_mock()
+    await moderation.send_to_pro_group(msg, "")
+    grp_kwargs = bot.send_message.call_args[1]
+    assert grp_kwargs["chat_id"] == -100555
+    assert grp_kwargs["link_preview_options"] == LinkPreviewOptions(is_disabled=True)
+    assert '<a href="tg://user?id=123">Super Admin</a>' in grp_kwargs["text"]
+    assert "(@admin_u)" in grp_kwargs["text"]
+    assert "<code>123</code>" in grp_kwargs["text"]
+    assert "/321\">ID 321</a>" in grp_kwargs["text"]
+
+    # 3. LOG_CHANNEL_ID == -1 skips log message
+    bot.send_message.reset_mock()
+    monkeypatch.setattr(moderation, "LOG_CHANNEL_ID", -1)
+    await moderation.send_to_channel(msg, "456")
+    bot.send_message.assert_not_called()
+
+

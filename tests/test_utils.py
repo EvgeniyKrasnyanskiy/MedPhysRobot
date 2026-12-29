@@ -63,3 +63,109 @@ async def test_album_middleware():
     assert len(call_data["album"]) == 2
     assert call_data["album"][0] == msg1
     assert call_data["album"][1] == msg2
+
+
+def test_format_user_log_and_html():
+    from aiogram.types import User
+    from utils.logger import format_user_log, format_user_html
+
+    u_with = User(id=123, is_bot=False, first_name="Ivan", last_name="<A&B>", username="ivan_test")
+    u_without = User(id=456, is_bot=False, first_name="NoNick")
+
+    assert format_user_log(u_with) == "Ivan <A&B> (@ivan_test, ID: 123)"
+    assert format_user_log(u_without) == "NoNick (ID: 456)"
+    assert format_user_log(None) == "Unknown"
+
+    html_with = format_user_html(u_with)
+    assert '<a href="tg://user?id=123">Ivan &lt;A&amp;B&gt;</a>' in html_with
+    assert "(@ivan_test)" in html_with
+    assert "<code>123</code>" in html_with
+
+    html_without = format_user_html(u_without)
+    assert '<a href="tg://user?id=456">NoNick</a>' in html_without
+    assert "@" not in html_without
+    assert "<code>456</code>" in html_without
+    assert format_user_html(None) == "Unknown"
+
+
+def test_format_log_entry_html_links_and_escaping():
+    from utils.telegram_logger import format_log_entry_html
+
+    entry = (
+        "2026-12-29 23:45:00 [INFO] mod: [MOD] user_id=456, by=789, "
+        "Ivan <A&B> (@ivan_test, ID: 123), chat_id=-100123, msg_id=55, "
+        "thread_id=24852, user_msg_id=77, admin_msg_id=88, original_user_id=99, <Message id=1>"
+    )
+    out = format_log_entry_html(entry)
+
+    assert "<pre>" not in out
+    assert "🔹 <code>23:45:00</code> <b>mod</b>:" in out
+    assert '<a href="tg://user?id=123">ID: 123</a>' in out
+    assert '<a href="tg://user?id=456">user_id=456</a>' in out
+    assert 'by=<a href="tg://user?id=789">789</a>' in out
+    assert "@ivan_test" in out
+    assert "Ivan &lt;A&amp;B&gt;" in out
+    assert "&lt;Message id=1&gt;" in out
+    # Non-user IDs must NOT be linkified
+    assert "tg://user?id=100123" not in out
+    assert "tg://user?id=55" not in out
+    assert "tg://user?id=24852" not in out
+    assert "tg://user?id=77" not in out
+    assert "tg://user?id=88" not in out
+    assert "tg://user?id=99" not in out
+
+    # Oversized line with heavy HTML escaping stays bounded
+    huge = "2026-12-29 23:45:01 [ERROR] bot: " + ("<tag>&" * 1000)
+    huge_out = format_log_entry_html(huge)
+    assert len(huge_out) < 3800
+    assert huge_out.endswith("…")
+
+
+def test_format_log_entry_html_fallback_multiline():
+    from utils.telegram_logger import format_log_entry_html
+
+    raw = "Traceback <err>\n  line with user_id=321"
+    out = format_log_entry_html(raw)
+    assert "&lt;err&gt;" in out
+    assert '<a href="tg://user?id=321">user_id=321</a>' in out
+
+
+def test_chunk_html_lines_preserves_whole_lines():
+    from utils.telegram_logger import chunk_html_lines
+
+    header = "🧾 <b>[MedPhysBot] Логи:</b>\n"
+    line1 = '🔹 <code>12:00:00</code> <b>a</b>: <a href="tg://user?id=1">ID: 1</a>'
+    line2 = '🔹 <code>12:00:01</code> <b>b</b>: <a href="tg://user?id=2">ID: 2</a>'
+    line3 = '🔹 <code>12:00:02</code> <b>c</b>: <a href="tg://user?id=3">ID: 3</a>'
+
+    max_len = len(header) + len(line1) + 1 + len(line2)
+    chunks = chunk_html_lines([line1, line2, line3], header=header, max_len=max_len)
+
+    assert len(chunks) == 2
+    assert chunks[0] == header + line1 + "\n" + line2
+    assert chunks[1] == header + line3
+
+
+@pytest.mark.asyncio
+async def test_telegram_log_handler_flush_html_no_pre():
+    from unittest.mock import AsyncMock
+    from aiogram import Bot
+    from aiogram.types import LinkPreviewOptions
+    from utils.telegram_logger import TelegramLogHandler
+
+    bot = AsyncMock(spec=Bot)
+    handler = TelegramLogHandler(bot=bot, log_channel_id=-100999)
+    handler.buffer.append("2026-12-29 23:45:00 [INFO] relay: Контент от Ivan (@ivan_test, ID: 123) <tag>")
+
+    await handler._flush()
+
+    bot.send_message.assert_called_once()
+    kwargs = bot.send_message.call_args[1]
+    assert kwargs["chat_id"] == -100999
+    assert kwargs["parse_mode"] == "HTML"
+    assert kwargs["link_preview_options"] == LinkPreviewOptions(is_disabled=True)
+    text = kwargs["text"]
+    assert "<pre>" not in text
+    assert '<a href="tg://user?id=123">ID: 123</a>' in text
+    assert "@ivan_test" in text
+    assert "&lt;tag&gt;" in text

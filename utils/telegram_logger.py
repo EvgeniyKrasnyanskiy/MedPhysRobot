@@ -1,15 +1,92 @@
 # utils/telegram_logger.py
 
+import html
 import logging
 import asyncio
+import re
 from collections import deque
 from aiogram import Bot
+from aiogram.types import LinkPreviewOptions
 
 from utils.config import DEBUG_MODE
 
 logger = logging.getLogger("telegram_logger")
 if DEBUG_MODE:
     logger.info("[TELEGRAM_LOGGER] telegram_logger.py загружен")
+
+_LOG_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) \[(DEBUG|INFO|WARNING|ERROR|CRITICAL)\] ([^:]+): (.*)$",
+    re.DOTALL,
+)
+_USER_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:(ID:\s*)(\d+)|(user_id=)(\d+)|(by=)(\d+))"
+)
+_LEVEL_ICONS = {
+    "DEBUG": "🐛",
+    "INFO": "🔹",
+    "WARNING": "⚠️",
+    "ERROR": "❌",
+    "CRITICAL": "🔥",
+}
+_MAX_RAW_LINE_LEN = 3200
+_MAX_CHUNK_LEN = 3800
+
+
+def _linkify_user_ids(escaped_text: str) -> str:
+    """Converts user ID markers in HTML-escaped log text into clickable tg://user links."""
+    def _replace(match: re.Match) -> str:
+        if match.group(1) is not None:
+            prefix, uid = match.group(1), match.group(2)
+            return f'<a href="tg://user?id={uid}">{prefix}{uid}</a>'
+        if match.group(3) is not None:
+            prefix, uid = match.group(3), match.group(4)
+            return f'<a href="tg://user?id={uid}">{prefix}{uid}</a>'
+        prefix, uid = match.group(5), match.group(6)
+        return f'{prefix}<a href="tg://user?id={uid}">{uid}</a>'
+
+    return _USER_ID_RE.sub(_replace, escaped_text)
+
+
+def format_log_entry_html(entry: str) -> str:
+    """Formats a single plain-text log record into safe HTML with clickable profile links and @mentions."""
+    if len(entry) > _MAX_RAW_LINE_LEN:
+        entry = entry[:_MAX_RAW_LINE_LEN] + "…"
+
+    match = _LOG_LINE_RE.match(entry)
+    if match:
+        _date_str, time_str, level, logger_name, msg = match.groups()
+        icon = _LEVEL_ICONS.get(level, "🔹")
+        safe_logger = html.escape(logger_name)
+        safe_msg = _linkify_user_ids(html.escape(msg))
+        formatted = f"{icon} <code>{time_str}</code> <b>{safe_logger}</b>: {safe_msg}"
+    else:
+        formatted = _linkify_user_ids(html.escape(entry))
+
+    if len(formatted) > _MAX_CHUNK_LEN - 64:
+        return html.escape(entry[:800]) + "…"
+    return formatted
+
+
+def chunk_html_lines(lines: list[str], header: str, max_len: int = _MAX_CHUNK_LEN) -> list[str]:
+    """Packs formatted HTML log lines into chunks without splitting any line or HTML tag."""
+    chunks: list[str] = []
+    current_lines: list[str] = []
+    current_len = len(header)
+
+    for line in lines:
+        extra = len(line) + (1 if current_lines else 0)
+        if current_lines and current_len + extra > max_len:
+            chunks.append(header + "\n".join(current_lines))
+            current_lines = [line]
+            current_len = len(header) + len(line)
+        else:
+            current_lines.append(line)
+            current_len += extra
+
+    if current_lines:
+        chunks.append(header + "\n".join(current_lines))
+
+    return chunks
 
 
 class TelegramLogHandler(logging.Handler):
@@ -60,20 +137,19 @@ class TelegramLogHandler(logging.Handler):
         # Snapshot and clear atomically; deque is mutable so we copy first
         entries = list(self.buffer)
         self.buffer.clear()
-        text = "\n".join(entries)
-
-        max_length = 4000
-        chunks = [text[i:i + max_length] for i in range(0, len(text), max_length)]
+        header = "🧾 <b>[MedPhysBot] Логи:</b>\n"
+        html_lines = [format_log_entry_html(entry) for entry in entries]
+        chunks = chunk_html_lines(html_lines, header=header)
         if DEBUG_MODE:
             print(f"[LOGGER] flush: отправляем {len(chunks)} чанков в Telegram")
 
         for chunk in chunks:
             try:
-                # Add [MedPhysBot] prefix to each chunk's header
                 await self.bot.send_message(
                     chat_id=self.log_channel_id,
-                    text=f"🧾 <b>[MedPhysBot] Логи:</b>\n<pre>{chunk}</pre>",
-                    parse_mode="HTML"
+                    text=chunk,
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
                 if DEBUG_MODE:
                     print("[LOGGER] flush: отправка успешна")

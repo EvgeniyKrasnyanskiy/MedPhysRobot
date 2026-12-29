@@ -3,7 +3,7 @@
 from aiogram import Router
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import CommandStart
-from utils.logger import get_logger
+from utils.logger import format_user_log, get_logger
 from utils.config import MEDPHYSPRO_CHANNEL_USERNAME
 
 logger = get_logger("start")
@@ -37,5 +37,5 @@ async def handle_start(message: Message):
         reply_markup=keyboard,
         parse_mode="HTML"
     )
-    logger.info(f"[START] Обрабатываю /start от {message.from_user.id}")
+    logger.info(f"[START] Обрабатываю /start от {format_user_log(message.from_user)}")
 

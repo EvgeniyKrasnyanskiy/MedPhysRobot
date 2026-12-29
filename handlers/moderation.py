@@ -4,7 +4,7 @@ import html
 import re
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message
+from aiogram.types import LinkPreviewOptions, Message
 from aiogram.filters import Command
 
 from utils.db import (
@@ -15,8 +15,15 @@ from utils.db import (
     get_user_by_forwarded,
     get_user_status
 )
-from utils.config import ADMIN_GROUP_ID, MEDPHYSPRO_GROUP_ID, MEDPHYSPRO_CHANNEL_ID, LOG_CHANNEL_ID, MEDPHYSPRO_GROUP_TOPIC_ID
-from utils.logger import get_logger
+from utils.config import (
+    ADMIN_GROUP_ID,
+    LOG_CHANNEL_ID,
+    MEDPHYSPRO_CHANNEL_ID,
+    MEDPHYSPRO_CHANNEL_USERNAME,
+    MEDPHYSPRO_GROUP_ID,
+    MEDPHYSPRO_GROUP_TOPIC_ID,
+)
+from utils.logger import format_user_html, format_user_log, get_logger
 from datetime import datetime, timedelta, timezone
 import asyncio
 
@@ -137,7 +144,7 @@ async def cmd_mute(message: Message, bot: Bot):
     mute_user(user_id, muted_until=muted_until)
 
     duration_str = message.text.split(maxsplit=1)[1].strip() if len(message.text.split(maxsplit=1)) > 1 else "2h"
-    logger.info(f"[MOD] Замьючен user_id={user_id} до {muted_until} UTC (на {duration_str})")
+    logger.info(f"[MOD] Замьючен user_id={user_id} до {muted_until} UTC (на {duration_str}), by={format_user_log(message.from_user)}")
     await message.reply(f"🔇 Пользователь {user_id} замьючен до {muted_until} UTC (на {duration_str}).")
 
     try:
@@ -165,7 +172,7 @@ async def cmd_unmute(message: Message, bot: Bot):
         return
 
     unmute_user(user_id)
-    logger.info(f"[MOD] Размьючен user_id={user_id}")
+    logger.info(f"[MOD] Размьючен user_id={user_id}, by={format_user_log(message.from_user)}")
     await message.reply(f"🔊 Пользователь {user_id} размьючен.")
 
     try:
@@ -194,7 +201,7 @@ async def cmd_ban(message: Message, bot: Bot):
     banned_at = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
     ban_user(user_id, banned_at=banned_at)
 
-    logger.info(f"[MOD] Забанен user_id={user_id} в {banned_at} UTC")
+    logger.info(f"[MOD] Забанен user_id={user_id} в {banned_at} UTC, by={format_user_log(message.from_user)}")
     await message.reply(f"🚫 Пользователь {user_id} заблокирован в {banned_at} UTC.")
 
     try:
@@ -221,7 +228,7 @@ async def cmd_unban(message: Message, bot: Bot):
         return
 
     unban_user(user_id)
-    logger.info(f"[MOD] Разбанен user_id={user_id}")
+    logger.info(f"[MOD] Разбанен user_id={user_id}, by={format_user_log(message.from_user)}")
     await message.reply(f"✅ Пользователь {user_id} разблокирован.")
 
     try:
@@ -274,7 +281,7 @@ async def cmd_send_to_pro_group(message: Message):
         await reply_required(message, "/pro")
         return
 
-    logger.info(f"[MOD] cmd_send_to_pro_group вызван: from_msg_id={message.reply_to_message.message_id}, by={message.from_user.id}")
+    logger.info(f"[MOD] cmd_send_to_pro_group вызван: from_msg_id={message.reply_to_message.message_id}, by={format_user_log(message.from_user)}")
 
     text_or_caption = message.text or message.caption or ""
     parts = text_or_caption.split(maxsplit=1)
@@ -289,7 +296,7 @@ async def send_to_pro_group(message: Message, args: str = ""):
     if target_message_id is not None:
         # Режим редактирования существующего сообщения в PRO-группе
         try:
-            logger.info(f"[MOD] Попытка редактирования сообщения в PRO-группе: msg_id={target_message_id}, by={message.from_user.id}")
+            logger.info(f"[MOD] Попытка редактирования сообщения в PRO-группе: msg_id={target_message_id}, by={format_user_log(message.from_user)}")
 
             reply = message.reply_to_message
             has_media = bool(
@@ -317,23 +324,20 @@ async def send_to_pro_group(message: Message, args: str = ""):
                     parse_mode="HTML"
                 )
 
-            clean_id = str(MEDPHYSPRO_GROUP_ID)
-            if clean_id.startswith("-100"):
-                clean_id = clean_id[4:]
-            elif clean_id.startswith("-"):
-                clean_id = clean_id[1:]
-            post_link = f"https://t.me/c/{clean_id}/{target_message_id}"
+            post_link = make_group_post_link(MEDPHYSPRO_GROUP_ID, target_message_id)
 
-            await message.bot.send_message(
-                chat_id=LOG_CHANNEL_ID,
-                text=(
-                    f"📝 <b>Отредактировано сообщение в PRO-группе</b>\n"
-                    f"↪️ Исходное msg_id (реплай): <code>{message.reply_to_message.message_id}</code>\n"
-                    f"✏️ Сообщение в группе: <a href=\"{post_link}\">ID {target_message_id}</a>\n"
-                    f"👤 Редактор: <a href=\"tg://user?id={message.from_user.id}\">{html.escape(message.from_user.full_name)}</a>"
-                ),
-                parse_mode="HTML"
-            )
+            if LOG_CHANNEL_ID != -1:
+                await message.bot.send_message(
+                    chat_id=LOG_CHANNEL_ID,
+                    text=(
+                        f"📝 <b>Отредактировано сообщение в PRO-группе</b>\n"
+                        f"↪️ Исходное msg_id (реплай): <code>{message.reply_to_message.message_id}</code>\n"
+                        f"✏️ Сообщение в группе: <a href=\"{post_link}\">ID {target_message_id}</a>\n"
+                        f"👤 Редактор: {format_user_html(message.from_user)}"
+                    ),
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
 
             await message.reply("✅ Сообщение в PRO-группе успешно отредактировано")
 
@@ -375,22 +379,28 @@ async def send_to_pro_group(message: Message, args: str = ""):
                 sent_messages = [copied]
 
             ids_str = ", ".join(str(m.message_id) for m in sent_messages)
+            post_links = ", ".join(
+                f'<a href="{make_group_post_link(MEDPHYSPRO_GROUP_ID, m.message_id)}">ID {m.message_id}</a>'
+                for m in sent_messages
+            )
             logger.info(
                 f"[MOD] Переслано в PRO-группу: from_msg_id={message.reply_to_message.message_id}, "
-                f"to_msg_ids=[{ids_str}], by={message.from_user.id}, thread_id={tid}, suffix='{suffix}'"
+                f"to_msg_ids=[{ids_str}], by={format_user_log(message.from_user)}, thread_id={tid}, suffix='{suffix}'"
             )
 
-            await message.bot.send_message(
-                chat_id=LOG_CHANNEL_ID,
-                text=(
-                    f"📤 <b>Переслано из админской группы в PRO-группу</b>\n"
-                    f"🧵 thread_id: <code>{tid}</code>\n"
-                    f"↪️ Исходное msg_id: <code>{message.reply_to_message.message_id}</code>\n"
-                    f"📨 Новые msg_id: <code>{ids_str}</code>\n"
-                    f"👤 Отправитель: <a href=\"tg://user?id={message.from_user.id}\">{html.escape(message.from_user.full_name)}</a>"
-                ),
-                parse_mode="HTML"
-            )
+            if LOG_CHANNEL_ID != -1:
+                await message.bot.send_message(
+                    chat_id=LOG_CHANNEL_ID,
+                    text=(
+                        f"📤 <b>Переслано из админской группы в PRO-группу</b>\n"
+                        f"🧵 thread_id: <code>{tid}</code>\n"
+                        f"↪️ Исходное msg_id: <code>{message.reply_to_message.message_id}</code>\n"
+                        f"📨 Новые сообщения: {post_links}\n"
+                        f"👤 Отправитель: {format_user_html(message.from_user)}"
+                    ),
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
 
             await message.reply("✅ Сообщение отправлено в PRO-группу")
 
@@ -412,7 +422,7 @@ async def cmd_send_to_channel(message: Message):
         await reply_required(message, "/channel")
         return
 
-    logger.info(f"[MOD] cmd_send_to_channel вызван: from_msg_id={message.reply_to_message.message_id}, by={message.from_user.id}")
+    logger.info(f"[MOD] cmd_send_to_channel вызван: from_msg_id={message.reply_to_message.message_id}, by={format_user_log(message.from_user)}")
 
     text_or_caption = message.text or message.caption or ""
     parts = text_or_caption.split(maxsplit=1)
@@ -433,9 +443,7 @@ def extract_message_id_from_link(text: str) -> int | None:
     return None
 
 
-def make_channel_post_link(chat_id: int, msg_id: int, username: str | None = None) -> str:
-    if username:
-        return f"https://t.me/{username.lstrip('@')}/{msg_id}"
+def make_group_post_link(chat_id: int, msg_id: int) -> str:
     clean_id = str(chat_id)
     if clean_id.startswith("-100"):
         clean_id = clean_id[4:]
@@ -444,13 +452,19 @@ def make_channel_post_link(chat_id: int, msg_id: int, username: str | None = Non
     return f"https://t.me/c/{clean_id}/{msg_id}"
 
 
+def make_channel_post_link(chat_id: int, msg_id: int, username: str | None = None) -> str:
+    if username:
+        return f"https://t.me/{username.lstrip('@')}/{msg_id}"
+    return make_group_post_link(chat_id, msg_id)
+
+
 async def send_to_channel(message: Message, args: str):
     target_message_id = extract_message_id_from_link(args)
 
     if target_message_id is not None:
         # Режим редактирования существующего сообщения
         try:
-            logger.info(f"[MOD] Попытка редактирования сообщения в канале: msg_id={target_message_id}, by={message.from_user.id}")
+            logger.info(f"[MOD] Попытка редактирования сообщения в канале: msg_id={target_message_id}, by={format_user_log(message.from_user)}")
 
             reply = message.reply_to_message
             has_media = bool(
@@ -478,19 +492,20 @@ async def send_to_channel(message: Message, args: str):
                     parse_mode="HTML"
                 )
 
-            from utils.config import MEDPHYSPRO_CHANNEL_USERNAME
             post_link = make_channel_post_link(MEDPHYSPRO_CHANNEL_ID, target_message_id, MEDPHYSPRO_CHANNEL_USERNAME)
 
-            await message.bot.send_message(
-                chat_id=LOG_CHANNEL_ID,
-                text=(
-                    f"📝 <b>Отредактировано сообщение в канале</b>\n"
-                    f"↪️ Исходное msg_id (реплай): <code>{message.reply_to_message.message_id}</code>\n"
-                    f"✏️ Сообщение в канале: <a href=\"{post_link}\">ID {target_message_id}</a>\n"
-                    f"👤 Редактор: <a href=\"tg://user?id={message.from_user.id}\">{html.escape(message.from_user.full_name)}</a>"
-                ),
-                parse_mode="HTML"
-            )
+            if LOG_CHANNEL_ID != -1:
+                await message.bot.send_message(
+                    chat_id=LOG_CHANNEL_ID,
+                    text=(
+                        f"📝 <b>Отредактировано сообщение в канале</b>\n"
+                        f"↪️ Исходное msg_id (реплай): <code>{message.reply_to_message.message_id}</code>\n"
+                        f"✏️ Сообщение в канале: <a href=\"{post_link}\">ID {target_message_id}</a>\n"
+                        f"👤 Редактор: {format_user_html(message.from_user)}"
+                    ),
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
 
             await message.reply("✅ Сообщение в канале успешно отредактировано")
 
@@ -523,21 +538,27 @@ async def send_to_channel(message: Message, args: str):
                 sent_messages = [copied]
 
             ids_str = ", ".join(str(m.message_id) for m in sent_messages)
+            post_links = ", ".join(
+                f'<a href="{make_channel_post_link(MEDPHYSPRO_CHANNEL_ID, m.message_id, MEDPHYSPRO_CHANNEL_USERNAME)}">ID {m.message_id}</a>'
+                for m in sent_messages
+            )
             logger.info(
                 f"[MOD] Переслано в канал: from_msg_id={message.reply_to_message.message_id}, "
-                f"to_msg_ids=[{ids_str}], by={message.from_user.id}"
+                f"to_msg_ids=[{ids_str}], by={format_user_log(message.from_user)}"
             )
 
-            await message.bot.send_message(
-                chat_id=LOG_CHANNEL_ID,
-                text=(
-                    f"📢 <b>Переслано из админской группы в канал</b>\n"
-                    f"↪️ Исходное msg_id: <code>{message.reply_to_message.message_id}</code>\n"
-                    f"📨 Новые msg_id: <code>{ids_str}</code>\n"
-                    f"👤 Отправитель: <a href=\"tg://user?id={message.from_user.id}\">{html.escape(message.from_user.full_name)}</a>"
-                ),
-                parse_mode="HTML"
-            )
+            if LOG_CHANNEL_ID != -1:
+                await message.bot.send_message(
+                    chat_id=LOG_CHANNEL_ID,
+                    text=(
+                        f"📢 <b>Переслано из админской группы в канал</b>\n"
+                        f"↪️ Исходное msg_id: <code>{message.reply_to_message.message_id}</code>\n"
+                        f"📨 Новые сообщения: {post_links}\n"
+                        f"👤 Отправитель: {format_user_html(message.from_user)}"
+                    ),
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
 
             await message.reply("✅ Сообщение отправлено в канал")
 

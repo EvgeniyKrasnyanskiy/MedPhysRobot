@@ -10,7 +10,7 @@ from aiogram.types import Message
 from utils.config import MEDPHYSPRO_GROUP_ID
 from utils.thanks_db import increment_thanks, get_top_thanked
 from utils.thanks_words import load_thanks_words
-from utils.logger import get_logger
+from utils.logger import format_user_log, get_logger
 
 router = Router()
 logger = get_logger("thanks")
@@ -36,13 +36,13 @@ async def detect_thanks(message: Message):
         if target_user and not target_user.is_bot and target_user.id != message.from_user.id:
             increment_thanks(target_user.id, target_user.full_name)
             logger.info(
-                f"[THANKS] +1 для {target_user.full_name} ({target_user.id}) — "
+                f"[THANKS] +1 для {format_user_log(target_user)} от {format_user_log(message.from_user)} — "
                 f"слова: {fuzzy_hits}, эмодзи: {emoji_hits}"
             )
 
 @router.message(F.chat.id == MEDPHYSPRO_GROUP_ID, Command("top10", ignore_mention=True, ignore_case=True))
 async def show_top_thanked(message: Message):
-    logger.info(f"[THANKS] Команда /top10 вызвана пользователем {message.from_user.full_name} ({message.from_user.id})")
+    logger.info(f"[THANKS] Команда /top10 вызвана: {format_user_log(message.from_user)}")
 
     top = get_top_thanked(limit=10)
     if not top:

@@ -1,8 +1,10 @@
 # utils/logger.py
 
+import html
 import logging
 from logging.handlers import RotatingFileHandler
 from aiogram import Bot
+from aiogram.types import User
 
 from utils.config import LOG_LEVEL
 from utils.paths import LOG_FILE_PATH
@@ -52,6 +54,24 @@ def get_logger(name: str) -> logging.Logger:
     logger.setLevel(LOG_LEVEL)
     logger.propagate = False
     return logger
+
+
+def format_user_log(user: User | None) -> str:
+    """Formats a Telegram user for plain-text logs (file/console) so TelegramLogHandler can linkify IDs."""
+    if user is None:
+        return "Unknown"
+    username = f"@{user.username}, " if user.username else ""
+    return f"{user.full_name} ({username}ID: {user.id})"
+
+
+def format_user_html(user: User | None) -> str:
+    """Formats a Telegram user as an HTML clickable profile link with optional @username and copyable ID."""
+    if user is None:
+        return "Unknown"
+    safe_name = html.escape(user.full_name)
+    profile_link = f'<a href="tg://user?id={user.id}">{safe_name}</a>'
+    username = f" (@{html.escape(user.username)})" if user.username else ""
+    return f"{profile_link}{username} · <code>{user.id}</code>"
 
 
 def init_all_loggers(bot: Bot) -> None:

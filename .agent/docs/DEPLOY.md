@@ -20,9 +20,33 @@ git push origin main
 
 ---
 
-## 2. Стандартный деплой и перезапуск на сервере
+## 2. Автодеплой через cron
 
-Автодеплой / cron не настроены — после `git push` обновления подтягиваются и перезапускаются вручную:
+Скрипт [deploy_medphys_bot.sh](../../scripts/deploy_medphys_bot.sh) проверяет `origin/main`, и **только при появлении новых коммитов** выполняет `git pull --ff-only origin main`, при необходимости обновляет зависимости из `requirements.txt` и перезапускает `medphys_bot`. В простое занимает 0 МБ ОЗУ и защищён блокировкой `flock` от наложения запусков.
+
+Однократная настройка на сервере (после `git pull origin main`):
+
+```bash
+# Проверить текущие cron-задачи на сервере
+crontab -l
+
+# Сделать скрипт исполняемым и добавить запуск каждые 5 минут
+chmod +x /root/projects/MedPhysRobot/scripts/deploy_medphys_bot.sh
+(crontab -l 2>/dev/null; echo "*/5 * * * * /root/projects/MedPhysRobot/scripts/deploy_medphys_bot.sh >> /var/log/medphys_deploy.log 2>&1") | crontab -
+```
+
+После активации вручную делать `git pull` на сервере не нужно — достаточно прогнать `pytest` локально и выполнить `git push origin main` (изменения применятся в течение 5 минут).
+
+Проверка логов автодеплоя и ручной запуск скрипта:
+
+```bash
+tail -n 30 /var/log/medphys_deploy.log
+/root/projects/MedPhysRobot/scripts/deploy_medphys_bot.sh
+```
+
+---
+
+## 3. Ручной деплой и перезапуск (если нужно сразу)
 
 ```bash
 cd /root/projects/MedPhysRobot
@@ -40,7 +64,7 @@ systemctl restart medphys_bot
 
 ---
 
-## 3. Диагностика и управление службой
+## 4. Диагностика и управление службой
 
 ```bash
 # Последние 30 строк логов

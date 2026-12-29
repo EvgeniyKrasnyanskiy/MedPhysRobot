@@ -169,3 +169,81 @@ async def test_telegram_log_handler_flush_html_no_pre():
     assert '<a href="tg://user?id=123">ID: 123</a>' in text
     assert "@ivan_test" in text
     assert "&lt;tag&gt;" in text
+
+
+def test_get_git_revision(tmp_path):
+    from medphysbot import get_git_revision
+
+    # Missing .git
+    assert get_git_revision(tmp_path) == "unknown"
+
+    git_dir = tmp_path / ".git"
+    refs_dir = git_dir / "refs" / "heads"
+    refs_dir.mkdir(parents=True)
+
+    # Normal ref file
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (refs_dir / "main").write_text("abcdef1234567890\n", encoding="utf-8")
+    assert get_git_revision(tmp_path) == "abcdef1 (main)"
+
+    # Fallback to packed-refs
+    (refs_dir / "main").unlink()
+    (git_dir / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted\n"
+        "9876543210fedcba refs/heads/main\n"
+        "^0000000000000000\n",
+        encoding="utf-8",
+    )
+    assert get_git_revision(tmp_path) == "9876543 (main)"
+
+    # Detached HEAD
+    (git_dir / "HEAD").write_text("1122334455667788\n", encoding="utf-8")
+    assert get_git_revision(tmp_path) == "1122334"
+
+
+@pytest.mark.asyncio
+async def test_send_startup_notification(monkeypatch):
+    import logging
+    from unittest.mock import AsyncMock
+    from aiogram import Bot
+    from aiogram.types import LinkPreviewOptions
+    import medphysbot
+
+    monkeypatch.setattr(medphysbot, "LOG_CHANNEL_ID", -100777)
+    monkeypatch.setattr(medphysbot, "DEBUG_MODE", False)
+    monkeypatch.setattr(medphysbot, "get_git_revision", lambda: "347f922 (main)")
+    monkeypatch.setattr(medphysbot, "get_process_rss_mb", lambda: 22.8)
+
+    bot = AsyncMock(spec=Bot)
+    logger = logging.getLogger("test_startup")
+
+    # 1. Initial startup
+    await medphysbot.send_startup_notification(bot, logger, reconnected=False)
+    bot.send_message.assert_called_once()
+    kwargs = bot.send_message.call_args[1]
+    assert kwargs["chat_id"] == -100777
+    assert kwargs["parse_mode"] == "HTML"
+    assert kwargs["link_preview_options"] == LinkPreviewOptions(is_disabled=True)
+    assert "🟢 <b>[MedPhysBot] Бот запущен</b>" in kwargs["text"]
+    assert "<code>347f922 (main)</code>" in kwargs["text"]
+    assert "<code>False</code>" in kwargs["text"]
+    assert "22.8 МБ" in kwargs["text"]
+
+    # 2. Reconnect without RAM metric
+    bot.send_message.reset_mock()
+    monkeypatch.setattr(medphysbot, "get_process_rss_mb", lambda: None)
+    await medphysbot.send_startup_notification(bot, logger, reconnected=True)
+    text_reconn = bot.send_message.call_args[1]["text"]
+    assert "🔄 <b>[MedPhysBot] Бот переподключён</b>" in text_reconn
+    assert "RAM:" not in text_reconn
+
+    # 3. Disabled LOG_CHANNEL_ID skips send
+    bot.send_message.reset_mock()
+    monkeypatch.setattr(medphysbot, "LOG_CHANNEL_ID", -1)
+    await medphysbot.send_startup_notification(bot, logger)
+    bot.send_message.assert_not_called()
+
+    # 4. Telegram error is swallowed safely
+    monkeypatch.setattr(medphysbot, "LOG_CHANNEL_ID", -100777)
+    bot.send_message.side_effect = RuntimeError("network down")
+    await medphysbot.send_startup_notification(bot, logger)

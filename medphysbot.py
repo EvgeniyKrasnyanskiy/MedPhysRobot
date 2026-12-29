@@ -1,16 +1,19 @@
 # medphysbot.py
 
 import asyncio
+import html
 import logging
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.types import LinkPreviewOptions
 
 # Core utilities (loaded at module level — lightweight, no handler code)
 from utils.db import cleanup_old_mappings, init_db
 from utils.logger import flush_telegram_loggers, init_all_loggers, start_telegram_loggers
-from utils.config import BOT_TOKEN, DEBUG_MODE
+from utils.config import BOT_TOKEN, DEBUG_MODE, LOG_CHANNEL_ID
 from utils.telegram_connect import TELEGRAM_BACKOFF, run_with_network_retry, wait_for_bot_connection
 from utils.ttl_storage import TTLMemoryStorage
 
@@ -20,6 +23,81 @@ from utils.ttl_storage import TTLMemoryStorage
 # and can be inspected / cancelled explicitly before spawning a replacement.
 # ---------------------------------------------------------------------------
 _cleanup_task: asyncio.Task | None = None
+
+
+def get_git_revision(base_dir: Path | None = None) -> str:
+    """Reads the current git commit SHA and branch directly from .git without spawning subprocesses."""
+    git_dir = (base_dir or Path(__file__).resolve().parent) / ".git"
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            ref = head[5:].strip()
+            branch = ref.removeprefix("refs/heads/")
+            ref_file = git_dir / ref
+            sha = ""
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8").strip()
+            else:
+                packed_refs = git_dir / "packed-refs"
+                if packed_refs.is_file():
+                    for line in packed_refs.read_text(encoding="utf-8").splitlines():
+                        if line.startswith(("#", "^")):
+                            continue
+                        parts = line.split(maxsplit=1)
+                        if len(parts) == 2 and parts[1].strip() == ref:
+                            sha = parts[0].strip()
+                            break
+            return f"{sha[:7]} ({branch})" if sha else branch
+        return head[:7] if head else "unknown"
+    except OSError:
+        return "unknown"
+
+
+def get_process_rss_mb() -> float | None:
+    """Returns current process RSS memory usage in MB on Linux, or None if unavailable."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(int(parts[1]) / 1024, 1)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+async def send_startup_notification(
+    bot: Bot,
+    logger: logging.Logger,
+    reconnected: bool = False,
+) -> None:
+    """Sends a compact startup or reconnect card to LOG_CHANNEL_ID if configured."""
+    if LOG_CHANNEL_ID == -1:
+        return
+
+    title = (
+        "🔄 <b>[MedPhysBot] Бот переподключён</b>"
+        if reconnected
+        else "🟢 <b>[MedPhysBot] Бот запущен</b>"
+    )
+    revision = html.escape(get_git_revision())
+    rss_mb = get_process_rss_mb()
+    ram_suffix = f" · 💾 RAM: <code>{rss_mb:.1f} МБ</code>" if rss_mb is not None else ""
+    text = (
+        f"{title}\n"
+        f"🔖 Версия: <code>{revision}</code>\n"
+        f"⚙️ DEBUG: <code>{DEBUG_MODE}</code>{ram_suffix}"
+    )
+    try:
+        await bot.send_message(
+            chat_id=LOG_CHANNEL_ID,
+            text=text,
+            parse_mode="HTML",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except Exception as exc:
+        logger.warning(f"[STARTUP] Не удалось отправить уведомление о запуске в канал логов: {exc}")
 
 
 async def main() -> None:
@@ -47,8 +125,10 @@ async def main() -> None:
     # 2. Shared FSM storage — one instance for the whole process lifetime.
     #    TTL=3600 s: abandoned dialogs are evicted after 1 h of inactivity.
     storage = TTLMemoryStorage(ttl=3600, eviction_interval=300)
+    attempt = 0
 
     while True:
+        attempt += 1
         # ------------------------------------------------------------------
         # 3. Create a fresh aiohttp session and Bot object for each attempt.
         #    A new session is required after each network failure because the
@@ -123,6 +203,7 @@ async def main() -> None:
             await asyncio.sleep(0.1)
             await flush_telegram_loggers()
             start_telegram_loggers()
+            await send_startup_notification(bot, logger, reconnected=(attempt > 1))
 
             # 9. Start polling.
             await dp.start_polling(bot, backoff_config=TELEGRAM_BACKOFF)
@@ -137,7 +218,11 @@ async def main() -> None:
             logger.error(f"Критический сбой polling: {e}. Рестарт через 10 сек...")
             await asyncio.sleep(10)
         finally:
-            # Always close the session; the next loop iteration creates a new one.
+            # Flush pending buffered logs and always close the session.
+            try:
+                await flush_telegram_loggers()
+            except Exception:
+                pass
             await bot.session.close()
 
     # Graceful shutdown: cancel background tasks and close storage.

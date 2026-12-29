@@ -404,3 +404,36 @@ async def test_throttling_middleware(monkeypatch):
     assert "флуд" in muted["reason"].lower()
     flood_msg.answer.assert_called_once()
     assert len(logged) == 1
+
+
+def test_relay_text_db_migration_and_storage(tmp_path, monkeypatch):
+    import sqlite3
+    from utils import db
+
+    legacy_db = str(tmp_path / "legacy_relay.db")
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute(
+            "CREATE TABLE relay_map (forwarded_id INTEGER PRIMARY KEY, original_user_id INTEGER NOT NULL, original_message_id INTEGER NOT NULL, timestamp TEXT)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(db, "DB_PATH", legacy_db)
+    db.init_db()
+
+    db.save_mapping(9001, 123, 55)
+    assert db.get_relay_text(9001) is None
+
+    db.save_relay_text(9001, "Исходное сообщение")
+    assert db.get_relay_text(9001) == "Исходное сообщение"
+
+    db.save_relay_text(9001, "Изменённое сообщение")
+    assert db.get_relay_text(9001) == "Изменённое сообщение"
+
+    long_text = "x" * (db.MAX_STORED_RELAY_TEXT + 100)
+    db.save_relay_text(9001, long_text)
+    stored = db.get_relay_text(9001)
+    assert stored.endswith("…")
+    assert len(stored) == db.MAX_STORED_RELAY_TEXT + 1

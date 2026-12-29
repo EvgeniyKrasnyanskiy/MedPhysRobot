@@ -38,12 +38,14 @@ from utils.config import (
 from utils.db import (
     ban_user,
     get_admin_msg_id,
+    get_relay_text,
     get_user_by_forwarded,
     get_user_reply_msg,
     is_banned,
     is_muted,
     mute_user,
     save_mapping,
+    save_relay_text,
     save_reply_mapping,
 )
 from utils.logger import format_user_html, format_user_log, get_logger
@@ -53,6 +55,7 @@ from utils.sender import (
     shift_entities,
     strip_relay_header_html,
     truncate_html_safe,
+    truncate_utf16,
     utf16_len,
     visible_html_utf16_len,
 )
@@ -207,6 +210,43 @@ async def safe_edit_reply_markup(
                     logger.warning(f"[RELAY] Не удалось восстановить кнопки: {inner_e}")
         elif "message is not modified" not in str(e).lower():
             logger.warning(f"[RELAY] Не удалось восстановить кнопки: {e}")
+
+
+def _format_diff_block(text: str | None, empty_label: str, limit: int = 1200) -> str:
+    """Formats a before/after text block safely as an HTML blockquote capped at limit UTF-16 units."""
+    if text is None:
+        return "<i>(исходный текст не сохранён)</i>"
+    if text == "":
+        return f"<i>({empty_label})</i>"
+    if utf16_len(text) > limit:
+        display = truncate_utf16(text, max(0, limit - 1)) + "…"
+    else:
+        display = text
+    return f"<blockquote>{html.escape(display)}</blockquote>"
+
+
+async def send_edit_diff_log(bot: Bot, user: User, old_text: str | None, new_text: str) -> None:
+    """Sends a compact before/after card to LOG_CHANNEL_ID when a user edits a relayed message."""
+    if LOG_CHANNEL_ID == -1:
+        return
+
+    old_block = _format_diff_block(old_text, "без текста/подписи")
+    new_block = _format_diff_block(new_text, "текст/подпись удалены")
+    text = (
+        f"✏️ <b>Пользователь отредактировал сообщение</b>\n"
+        f"👤 Автор: {format_user_html(user)}\n\n"
+        f"<b>Было:</b>\n{old_block}\n\n"
+        f"<b>Стало:</b>\n{new_block}"
+    )
+    try:
+        await bot.send_message(
+            chat_id=LOG_CHANNEL_ID,
+            text=text,
+            parse_mode="HTML",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except Exception as exc:
+        logger.warning(f"[RELAY] Не удалось отправить лог правки в LOG_CHANNEL_ID: {exc}")
 
 
 async def relay_content(
@@ -406,12 +446,20 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
                         sent = await bot.send_media_group(chat_id=ADMIN_GROUP_ID, media=media)
                         for s_msg, orig_msg in zip(sent, grp):
                             save_mapping(s_msg.message_id, user.id, orig_msg.message_id)
+                            save_relay_text(
+                                s_msg.message_id,
+                                getattr(orig_msg, "caption", None) or getattr(orig_msg, "text", None) or "",
+                            )
                         logger.info(f"[RELAY] Альбом ({cat}, {len(media)} шт.) от {format_user_log(user)}")
                     else:
                         for msg in grp:
                             sent_list = await relay_content(msg, bot, header_html=header_html if is_first_group else "")
                             if sent_list:
                                 save_mapping(sent_list[0].message_id, user.id, msg.message_id)
+                                save_relay_text(
+                                    sent_list[0].message_id,
+                                    getattr(msg, "caption", None) or getattr(msg, "text", None) or "",
+                                )
                             is_first_group = False
                 else:
                     for msg in grp:
@@ -419,6 +467,10 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
                         sent_list = await relay_content(msg, bot, header_html=prefix_to_use)
                         if sent_list:
                             save_mapping(sent_list[0].message_id, user.id, msg.message_id)
+                            save_relay_text(
+                                sent_list[0].message_id,
+                                getattr(msg, "caption", None) or getattr(msg, "text", None) or "",
+                            )
                         is_first_group = False
 
         # 🔁 Пересланное сообщение
@@ -459,6 +511,10 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
             if sent_list:
                 for s_msg in sent_list:
                     save_mapping(s_msg.message_id, user.id, message.message_id)
+                save_relay_text(
+                    sent_list[0].message_id,
+                    getattr(message, "text", None) or getattr(message, "caption", None) or "",
+                )
                 logger.info(f"[RELAY] Контент от {format_user_log(user)}")
 
         await message.answer("✅ Ваше сообщение получено!")
@@ -546,10 +602,12 @@ async def handle_edited_private_message(message: Message, bot: Bot):
             pass
         return
 
+    old_text = get_relay_text(admin_msg_id)
     has_caption_media = bool(
         message.photo or message.video or message.document
         or message.audio or message.voice or message.animation
     )
+    new_plain = (message.caption or "") if has_caption_media else (message.text or "")
 
     edit_markup = build_admin_keyboard(user.id, user.username)
     try:
@@ -557,7 +615,7 @@ async def handle_edited_private_message(message: Message, bot: Bot):
             new_caption = build_edited_content(
                 user=user,
                 body_html=message.html_text or "",
-                plain_body=message.caption or "",
+                plain_body=new_plain,
                 limit=1024,
             )
             try:
@@ -583,7 +641,7 @@ async def handle_edited_private_message(message: Message, bot: Bot):
             new_text = build_edited_content(
                 user=user,
                 body_html=message.html_text or "",
-                plain_body=message.text or "",
+                plain_body=new_plain,
                 limit=4096,
             )
             try:
@@ -608,7 +666,9 @@ async def handle_edited_private_message(message: Message, bot: Bot):
         else:
             logger.warning(f"[RELAY] Не удалось обновить сообщение от {user.id}: нет text/caption")
             return
+        save_relay_text(admin_msg_id, new_plain)
         logger.info(f"[RELAY] Обновлено сообщение от {format_user_log(user)}")
+        await send_edit_diff_log(bot, user, old_text, new_plain)
     except TelegramBadRequest as e:
         if "message is not modified" in str(e).lower():
             logger.debug(f"[RELAY] Сообщение от {user.id} не изменилось (message is not modified)")

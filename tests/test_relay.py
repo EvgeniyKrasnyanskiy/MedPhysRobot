@@ -664,3 +664,77 @@ async def test_admin_callbacks_quick_mute_and_ban(monkeypatch):
     assert "Быстрый бан" in banned["reason"]
     assert len(logged) == 2
 
+
+@pytest.mark.asyncio
+async def test_handle_edited_private_message_logs_before_and_after(monkeypatch):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.types import LinkPreviewOptions
+    from handlers import relay
+    from unittest.mock import AsyncMock, MagicMock
+
+    saved_texts = []
+    monkeypatch.setattr(relay, "LOG_CHANNEL_ID", -100555)
+    monkeypatch.setattr(relay, "is_banned", lambda uid: False)
+    monkeypatch.setattr(relay, "is_muted", lambda uid: False)
+    monkeypatch.setattr(relay, "get_admin_msg_id", lambda uid, mid: 500)
+    monkeypatch.setattr(relay, "get_relay_text", lambda fwd_id: "Старый <текст> & данные")
+    monkeypatch.setattr(relay, "save_relay_text", lambda fwd_id, txt: saved_texts.append((fwd_id, txt)))
+
+    user = User(id=123, is_bot=False, first_name="Ivan", username="ivan_test")
+    bot = AsyncMock()
+
+    def make_msg(text="Новый <текст>"):
+        return MagicMock(
+            spec=Message,
+            message_id=10,
+            from_user=user,
+            photo=None,
+            video=None,
+            document=None,
+            audio=None,
+            voice=None,
+            animation=None,
+            text=text,
+            caption=None,
+            html_text=html.escape(text),
+        )
+
+    # 1. Normal edit sends before/after card and updates stored text
+    await relay.handle_edited_private_message(message=make_msg(), bot=bot)
+    assert saved_texts == [(500, "Новый <текст>")]
+    bot.send_message.assert_called_once()
+    kwargs = bot.send_message.call_args[1]
+    assert kwargs["chat_id"] == -100555
+    assert kwargs["parse_mode"] == "HTML"
+    assert kwargs["link_preview_options"] == LinkPreviewOptions(is_disabled=True)
+    card = kwargs["text"]
+    assert "✏️ <b>Пользователь отредактировал сообщение</b>" in card
+    assert 'href="tg://user?id=123"' in card
+    assert "(@ivan_test)" in card
+    assert "<code>123</code>" in card
+    assert "<b>Было:</b>\n<blockquote>Старый &lt;текст&gt; &amp; данные</blockquote>" in card
+    assert "<b>Стало:</b>\n<blockquote>Новый &lt;текст&gt;</blockquote>" in card
+
+    # 2. Missing old_text shows explicit fallback
+    bot.send_message.reset_mock()
+    monkeypatch.setattr(relay, "get_relay_text", lambda fwd_id: None)
+    await relay.handle_edited_private_message(message=make_msg("Правка"), bot=bot)
+    assert "(исходный текст не сохранён)" in bot.send_message.call_args[1]["text"]
+
+    # 3. LOG_CHANNEL_ID == -1 skips log card
+    bot.send_message.reset_mock()
+    monkeypatch.setattr(relay, "LOG_CHANNEL_ID", -1)
+    await relay.handle_edited_private_message(message=make_msg("Ещё правка"), bot=bot)
+    bot.send_message.assert_not_called()
+
+    # 4. message is not modified skips log card and save_relay_text
+    monkeypatch.setattr(relay, "LOG_CHANNEL_ID", -100555)
+    saved_texts.clear()
+    bot.edit_message_text.side_effect = TelegramBadRequest(
+        message="Bad Request: message is not modified",
+        method=MagicMock(),
+    )
+    await relay.handle_edited_private_message(message=make_msg("Без изменений"), bot=bot)
+    bot.send_message.assert_not_called()
+    assert saved_texts == []
+

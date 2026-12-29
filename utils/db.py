@@ -22,9 +22,14 @@ def init_db():
                 forwarded_id INTEGER PRIMARY KEY,
                 original_user_id INTEGER NOT NULL,
                 original_message_id INTEGER NOT NULL,
+                last_text TEXT DEFAULT NULL,
                 timestamp TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("PRAGMA table_info(relay_map)")
+        relay_cols = {row[1] for row in cursor.fetchall()}
+        if "last_text" not in relay_cols:
+            cursor.execute("ALTER TABLE relay_map ADD COLUMN last_text TEXT DEFAULT NULL")
 
         # Таблица пользователей
         cursor.execute("""
@@ -94,6 +99,42 @@ def save_mapping(forwarded_id: int, user_id: int, original_id: int):
             VALUES (?, ?, ?)
         """, (forwarded_id, user_id, original_id))
         conn.commit()
+
+MAX_STORED_RELAY_TEXT = 1500
+
+
+def save_relay_text(forwarded_id: int, text: str | None) -> None:
+    """Stores the latest plain text/caption for a relayed message to support edit diff logs."""
+    stored = text
+    if stored is not None and len(stored) > MAX_STORED_RELAY_TEXT:
+        stored = stored[:MAX_STORED_RELAY_TEXT] + "…"
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE relay_map SET last_text = ? WHERE forwarded_id = ?",
+                (stored, forwarded_id),
+            )
+            conn.commit()
+    except sqlite3.OperationalError as e:
+        logger.debug(f"[DB] save_relay_text skipped: {e}")
+
+
+def get_relay_text(forwarded_id: int) -> str | None:
+    """Retrieves the previously stored plain text/caption for a relayed message."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT last_text FROM relay_map WHERE forwarded_id = ?",
+                (forwarded_id,),
+            )
+            result = cursor.fetchone()
+            return result[0] if result else None
+    except sqlite3.OperationalError as e:
+        logger.debug(f"[DB] get_relay_text skipped: {e}")
+        return None
+
 
 def get_user_by_forwarded(forwarded_id: int) -> int | None:
     with sqlite3.connect(DB_PATH) as conn:

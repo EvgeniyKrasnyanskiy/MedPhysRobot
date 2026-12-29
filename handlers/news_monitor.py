@@ -79,8 +79,6 @@ def get_group_msg_id(message_id: int) -> int | None:
 def contains_deleted_marker(text: str | None) -> bool:
     return text and "deleted" in text.lower()
 
-init_forwarded_news_table()
-
 
 @router.channel_post()
 async def forward_news(message: Message, bot: Bot):

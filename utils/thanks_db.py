@@ -41,5 +41,3 @@ def get_top_thanked(limit: int = 10) -> list[tuple[str, int]]:
         """, (limit,))
         result = cursor.fetchall()
     return result
-
-init_thanks_table()

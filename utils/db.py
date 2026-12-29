@@ -10,7 +10,9 @@ logger = get_logger("db")
 logger.info("[DB] db.py загружен")
 
 def init_db():
-    os.makedirs("data", exist_ok=True)
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
 
@@ -47,7 +49,21 @@ def init_db():
             CREATE TABLE IF NOT EXISTS forwarded_news (
                 message_id INTEGER PRIMARY KEY,
                 content_hash TEXT NOT NULL,
+                group_msg_id INTEGER,
                 forwarded_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("PRAGMA table_info(forwarded_news)")
+        news_cols = {row[1] for row in cursor.fetchall()}
+        if "group_msg_id" not in news_cols:
+            cursor.execute("ALTER TABLE forwarded_news ADD COLUMN group_msg_id INTEGER")
+
+        # Таблица благодарностей
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS thanks (
+                user_id INTEGER PRIMARY KEY,
+                name TEXT,
+                count INTEGER DEFAULT 0
             )
         """)
 

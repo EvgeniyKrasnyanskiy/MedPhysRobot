@@ -1,5 +1,7 @@
 # utils/sender.py
 
+import html
+import re
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, MessageEntity, LinkPreviewOptions, InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio, InputMediaAnimation
@@ -19,6 +21,86 @@ def split_text(text: str, limit: int) -> list[str]:
 def utf16_len(s: str) -> int:
     """Возвращает длину строки в единицах UTF-16 (как ожидает Telegram API)."""
     return len(s.encode('utf-16-le')) // 2
+
+
+def visible_html_utf16_len(html_text: str) -> int:
+    """Returns UTF-16 length of visible text rendered from HTML (excluding tags and decoding entities)."""
+    if not html_text:
+        return 0
+    return utf16_len(html.unescape(re.sub(r"<[^>]+>", "", html_text)))
+
+
+def truncate_utf16(text: str, max_units: int) -> str:
+    """Truncates plain text to at most max_units UTF-16 code units without splitting surrogate pairs."""
+    if max_units <= 0 or not text:
+        return ""
+    if utf16_len(text) <= max_units:
+        return text
+    units = 0
+    chars: list[str] = []
+    for ch in text:
+        ch_units = 2 if ord(ch) > 0xFFFF else 1
+        if units + ch_units > max_units:
+            break
+        chars.append(ch)
+        units += ch_units
+    return "".join(chars)
+
+
+def truncate_html_safe(html_text: str, plain_fallback: str, max_units: int) -> str:
+    """Returns html_text if visible UTF-16 length fits; otherwise safely truncates plain text and escapes."""
+    if visible_html_utf16_len(html_text) <= max_units:
+        return html_text
+    if max_units <= 0:
+        return ""
+    available = max(0, max_units - 1)
+    source = plain_fallback if plain_fallback else html.unescape(re.sub(r"<[^>]+>", "", html_text or ""))
+    return html.escape(truncate_utf16(source, available)) + "…"
+
+
+def _split_plain_utf16(text: str, limit: int) -> list[str]:
+    """Splits plain text into chunks of at most limit UTF-16 code units, preferring line/word boundaries."""
+    if not text:
+        return [""]
+    chunks: list[str] = []
+    remaining = text
+    while remaining:
+        if utf16_len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        units = 0
+        end = 0
+        for idx, ch in enumerate(remaining):
+            ch_units = 2 if ord(ch) > 0xFFFF else 1
+            if units + ch_units > limit:
+                break
+            units += ch_units
+            end = idx + 1
+        if end == 0:
+            end = 1
+        split_at = end
+        min_break = max(1, end // 2)
+        nl = remaining.rfind("\n", min_break, end)
+        sp = remaining.rfind(" ", min_break, end)
+        if nl != -1:
+            split_at = nl + 1
+        elif sp != -1:
+            split_at = sp + 1
+        chunks.append(remaining[:split_at].rstrip(" "))
+        remaining = remaining[split_at:]
+    return chunks
+
+
+def split_text_safe(text: str, limit: int, is_html: bool = False) -> list[str]:
+    """Splits text respecting Telegram UTF-16 limits without tearing HTML tags."""
+    if not is_html:
+        return split_text(text, limit)
+    if not text:
+        return [""]
+    if visible_html_utf16_len(text) <= limit:
+        return [text]
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+    return [html.escape(part) for part in _split_plain_utf16(plain, limit)]
 
 def slice_entities(entities: list[MessageEntity] | None, start: int, end: int) -> list[MessageEntity]:
     """Пересчитывает entities для куска текста [start, end)."""
@@ -131,6 +213,8 @@ async def send_content_to_group(
     sent_messages: list[Message] = []
     has_media = bool(message.photo or message.video or message.document or message.audio or message.voice or message.animation or message.sticker or message.video_note)
 
+    base_text_len = visible_html_utf16_len(base_text) if parse_mode == "HTML" else utf16_len(base_text)
+
     try:
         # Добавлено: Проверка на альбом (media group)
         if message.media_group_id:
@@ -140,20 +224,19 @@ async def send_content_to_group(
                 chat_id=chat_id,
                 from_chat_id=message.chat.id,
                 message_id=message.message_id,
-                caption=base_text if utf16_len(base_text) <= MAX_CAPTION else None,
-                caption_entities=entities if utf16_len(base_text) <= MAX_CAPTION and not parse_mode else None,
-                parse_mode=parse_mode if utf16_len(base_text) <= MAX_CAPTION else None,
+                caption=base_text if base_text_len <= MAX_CAPTION else None,
+                caption_entities=entities if base_text_len <= MAX_CAPTION and not parse_mode else None,
+                parse_mode=parse_mode if base_text_len <= MAX_CAPTION else None,
                 **add_thread({})
             )
             sent_messages.append(sent)
-            if suffix and (utf16_len(base_text) > MAX_CAPTION or not base_text.endswith(suffix)):
+            if suffix and (base_text_len > MAX_CAPTION or not base_text.endswith(suffix)):
                 extra = await bot.send_message(chat_id=chat_id, text=suffix, **add_text_kwargs({}))
                 sent_messages.append(extra)
             return sent_messages
 
         # Оптимизированная отправка для коротких сообщений
-        # ВАЖНО: используем utf16_len для проверки лимитов Telegram
-        base_text_len = utf16_len(base_text)
+        # ВАЖНО: используем видимую длину в UTF-16 для проверки лимитов Telegram
         limit = MAX_CAPTION if has_media else MAX_TEXT
         
         if base_text_len <= limit and not message.poll and not message.media_group_id:
@@ -191,7 +274,7 @@ async def send_content_to_group(
     # Manual для длинных или специальных
     try:
         if has_media:
-            parts = split_text(base_text, MAX_CAPTION)
+            parts = split_text_safe(base_text, MAX_CAPTION, is_html=(parse_mode == "HTML"))
             for idx, chunk in enumerate(parts):
                 chunk_entities = slice_entities(entities, idx * MAX_CAPTION, (idx + 1) * MAX_CAPTION)
                 kwargs = add_thread({
@@ -250,7 +333,7 @@ async def send_content_to_group(
                     sent_messages.append(sent)
 
         elif message.text:
-            parts = split_text(base_text, MAX_TEXT)
+            parts = split_text_safe(base_text, MAX_TEXT, is_html=(parse_mode == "HTML"))
             for idx, chunk in enumerate(parts):
                 chunk_entities = slice_entities(entities, idx * MAX_TEXT, (idx + 1) * MAX_TEXT)
                 sent = await bot.send_message(

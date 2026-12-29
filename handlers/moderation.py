@@ -34,12 +34,25 @@ router = Router()
 logger = get_logger("moderation")
 logger.info("[MOD] moderation.py загружен")
 
-MAX_CAPTION = 1024
-MAX_TEXT = 4096  # лимит для обычного send_message
+MSK_TZ = timezone(timedelta(hours=3))
 
-def split_text(text: str, limit: int) -> list[str]:
-    """Разбивает текст на части по limit символов."""
-    return [text[i:i+limit] for i in range(0, len(text), limit)]
+
+def format_dt_human(iso_str: str | None) -> str:
+    """Formats an ISO timestamp into readable DD.MM.YYYY HH:MM МСК."""
+    if not iso_str:
+        return "неизвестно"
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(MSK_TZ).strftime("%d.%m.%Y %H:%M МСК")
+    except ValueError:
+        return iso_str
+
+
+def format_user_id_link(user_id: int) -> str:
+    """Returns a clickable HTML link for a numeric Telegram user ID."""
+    return f'<a href="tg://user?id={user_id}">{user_id}</a>'
 
 def extract_user_id_from_reply(message: Message) -> int | None:
     if not message.reply_to_message:
@@ -131,7 +144,11 @@ async def cmd_mute(message: Message, bot: Bot):
 
     duration = parse_mute_duration(message.text)
     if duration is None:
-        info = await message.reply("❗ Неверный формат времени. Используйте: `/mute [время][m/h/d/w]`, например `/mute 2h` или `/mute 30m`.")
+        info = await message.reply(
+            "❗ Неверный формат времени. Используйте: <code>/mute [время][m/h/d/w]</code>, "
+            "например <code>/mute 2h</code> или <code>/mute 30m</code>.",
+            parse_mode="HTML",
+        )
         await asyncio.sleep(5)
         try:
             await message.delete()
@@ -141,14 +158,23 @@ async def cmd_mute(message: Message, bot: Bot):
         return
 
     muted_until = (datetime.now(timezone.utc) + duration).isoformat()
+    human_until = format_dt_human(muted_until)
     mute_user(user_id, muted_until=muted_until)
 
     duration_str = message.text.split(maxsplit=1)[1].strip() if len(message.text.split(maxsplit=1)) > 1 else "2h"
+    safe_duration = html.escape(duration_str)
     logger.info(f"[MOD] Замьючен user_id={user_id} до {muted_until} UTC (на {duration_str}), by={format_user_log(message.from_user)}")
-    await message.reply(f"🔇 Пользователь {user_id} замьючен до {muted_until} UTC (на {duration_str}).")
+    await message.reply(
+        f"🔇 Пользователь {format_user_id_link(user_id)} замьючен до <b>{human_until}</b> (на <code>{safe_duration}</code>).",
+        parse_mode="HTML",
+    )
 
     try:
-        await bot.send_message(user_id, f"🔇 Вы были временно замьючены до {muted_until} UTC (на {duration_str}).")
+        await bot.send_message(
+            user_id,
+            f"🔇 Вы были временно замьючены до <b>{human_until}</b> (на <code>{safe_duration}</code>).",
+            parse_mode="HTML",
+        )
     except Exception as e:
         logger.warning(f"[MOD] Не удалось отправить уведомление user_id={user_id}: {e}")
 
@@ -173,7 +199,7 @@ async def cmd_unmute(message: Message, bot: Bot):
 
     unmute_user(user_id)
     logger.info(f"[MOD] Размьючен user_id={user_id}, by={format_user_log(message.from_user)}")
-    await message.reply(f"🔊 Пользователь {user_id} размьючен.")
+    await message.reply(f"🔊 Пользователь {format_user_id_link(user_id)} размьючен.", parse_mode="HTML")
 
     try:
         await bot.send_message(user_id, "🔊 Вы были размьючены.")
@@ -198,14 +224,22 @@ async def cmd_ban(message: Message, bot: Bot):
         await reply_required(message, "/ban")
         return
 
-    banned_at = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    banned_at = datetime.now(timezone.utc).isoformat()
+    human_banned_at = format_dt_human(banned_at)
     ban_user(user_id, banned_at=banned_at)
 
     logger.info(f"[MOD] Забанен user_id={user_id} в {banned_at} UTC, by={format_user_log(message.from_user)}")
-    await message.reply(f"🚫 Пользователь {user_id} заблокирован в {banned_at} UTC.")
+    await message.reply(
+        f"🚫 Пользователь {format_user_id_link(user_id)} заблокирован ({human_banned_at}).",
+        parse_mode="HTML",
+    )
 
     try:
-        await bot.send_message(user_id, f"🚫 Вы были заблокированы в {banned_at} UTC.")
+        await bot.send_message(
+            user_id,
+            f"🚫 Вы были заблокированы ({human_banned_at}).",
+            parse_mode="HTML",
+        )
     except Exception as e:
         logger.warning(f"[MOD] Не удалось отправить уведомление user_id={user_id}: {e}")
 
@@ -229,7 +263,7 @@ async def cmd_unban(message: Message, bot: Bot):
 
     unban_user(user_id)
     logger.info(f"[MOD] Разбанен user_id={user_id}, by={format_user_log(message.from_user)}")
-    await message.reply(f"✅ Пользователь {user_id} разблокирован.")
+    await message.reply(f"✅ Пользователь {format_user_id_link(user_id)} разблокирован.", parse_mode="HTML")
 
     try:
         await bot.send_message(user_id, "✅ Вы были разблокированы.")
@@ -259,16 +293,25 @@ async def cmd_status(message: Message):
         return
 
     if status.get("banned"):
-        banned_at = status.get("banned_at")
-        await message.answer(f"🚫 Пользователь {user_id} заблокирован с {banned_at} UTC.")
+        banned_at = format_dt_human(status.get("banned_at"))
+        await message.answer(
+            f"🚫 Пользователь {format_user_id_link(user_id)} заблокирован с <b>{banned_at}</b>.",
+            parse_mode="HTML",
+        )
         return
 
     if status.get("muted"):
-        muted_until = status.get("muted_until")
-        await message.answer(f"🔇 Пользователь {user_id} замьючен до {muted_until} UTC.")
+        muted_until = format_dt_human(status.get("muted_until"))
+        await message.answer(
+            f"🔇 Пользователь {format_user_id_link(user_id)} замьючен до <b>{muted_until}</b>.",
+            parse_mode="HTML",
+        )
         return
 
-    await message.answer(f"✅ У пользователя {user_id} нет ограничений.")
+    await message.answer(
+        f"✅ У пользователя {format_user_id_link(user_id)} нет ограничений.",
+        parse_mode="HTML",
+    )
 
 
 # ↪️ /send_to_pro_group или /pro

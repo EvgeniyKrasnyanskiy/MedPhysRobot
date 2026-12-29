@@ -314,3 +314,70 @@ async def test_log_channel_cards_include_profile_and_disable_preview(monkeypatch
     bot.send_message.assert_not_called()
 
 
+def test_format_dt_human():
+    from handlers.moderation import format_dt_human
+
+    # 20:15 UTC -> 23:15 МСК
+    assert format_dt_human("2026-12-29T20:15:33.123456+00:00") == "29.12.2026 23:15 МСК"
+    assert format_dt_human(None) == "неизвестно"
+    assert format_dt_human("not-a-date") == "not-a-date"
+
+
+@pytest.mark.asyncio
+async def test_cmd_ban_uses_current_utc_not_plus_2h(monkeypatch):
+    from datetime import datetime, timezone
+    from handlers import moderation
+
+    captured = {}
+    monkeypatch.setattr(moderation, "extract_user_id_from_reply", lambda m: 456)
+    monkeypatch.setattr(moderation, "ban_user", lambda uid, banned_at: captured.update(uid=uid, banned_at=banned_at))
+
+    bot = AsyncMock(spec=Bot)
+    msg = MagicMock(
+        spec=Message,
+        chat=MagicMock(id=moderation.ADMIN_GROUP_ID),
+        reply_to_message=MagicMock(spec=Message),
+        from_user=User(id=123, is_bot=False, first_name="Admin"),
+        text="/ban",
+    )
+    msg.reply = AsyncMock()
+
+    before = datetime.now(timezone.utc)
+    await moderation.cmd_ban(msg, bot)
+    after = datetime.now(timezone.utc)
+
+    parsed = datetime.fromisoformat(captured["banned_at"])
+    assert before <= parsed <= after
+    assert msg.reply.call_args[1]["parse_mode"] == "HTML"
+    assert 'href="tg://user?id=456"' in msg.reply.call_args[0][0]
+    assert "МСК" in msg.reply.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_cmd_mute_invalid_format_uses_html_code(monkeypatch):
+    from handlers import moderation
+
+    monkeypatch.setattr(moderation, "extract_user_id_from_reply", lambda m: 456)
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+
+    info_mock = MagicMock()
+    info_mock.delete = AsyncMock()
+    msg = MagicMock(
+        spec=Message,
+        chat=MagicMock(id=moderation.ADMIN_GROUP_ID),
+        reply_to_message=MagicMock(spec=Message),
+        from_user=User(id=123, is_bot=False, first_name="Admin"),
+        text="/mute abc",
+    )
+    msg.reply = AsyncMock(return_value=info_mock)
+    msg.delete = AsyncMock()
+
+    await moderation.cmd_mute(msg, AsyncMock(spec=Bot))
+
+    msg.reply.assert_called_once()
+    text = msg.reply.call_args[0][0]
+    assert "`" not in text
+    assert "<code>" in text
+    assert msg.reply.call_args[1]["parse_mode"] == "HTML"
+
+

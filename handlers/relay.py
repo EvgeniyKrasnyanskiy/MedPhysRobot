@@ -10,7 +10,7 @@ from utils.config import ADMIN_GROUP_ID
 from utils.db import save_mapping, get_user_by_forwarded, is_banned, is_muted, get_admin_msg_id, get_user_reply_msg, \
     save_reply_mapping
 from utils.logger import format_user_log, get_logger
-from utils.sender import send_content_to_group, shift_entities, utf16_len
+from utils.sender import send_content_to_group, shift_entities, truncate_html_safe, utf16_len, visible_html_utf16_len
 
 router = Router()
 logger = get_logger("relay")
@@ -214,21 +214,22 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
 
                     if is_first_group:
                         combined_caption = header_html + user_html
-                        if utf16_len(combined_caption) <= 1024:
+                        if visible_html_utf16_len(combined_caption) <= 1024:
                             first_caption = combined_caption
                         else:
                             await bot.send_message(chat_id=ADMIN_GROUP_ID, text=header_html, parse_mode="HTML")
-                            first_caption = user_html if utf16_len(user_html) <= 1024 else ""
+                            first_caption = user_html if visible_html_utf16_len(user_html) <= 1024 else ""
                             if not first_caption and user_html:
                                 await bot.send_message(chat_id=ADMIN_GROUP_ID, text=user_html, parse_mode="HTML")
                     else:
-                        first_caption = user_html if utf16_len(user_html) <= 1024 else ""
+                        first_caption = user_html if visible_html_utf16_len(user_html) <= 1024 else ""
 
                     media = []
                     for i, msg in enumerate(grp):
-                        cap = first_caption if i == 0 else (msg.html_text or "")
-                        if utf16_len(cap) > 1024:
-                            cap = cap[:1024]
+                        if i == 0:
+                            cap = first_caption
+                        else:
+                            cap = truncate_html_safe(msg.html_text or "", getattr(msg, "caption", None) or "", 1024)
                         media_item = create_input_media(msg, caption=cap if cap else None)
                         if media_item:
                             media.append(media_item)
@@ -303,9 +304,7 @@ async def handle_group_reply(message: Message, bot: Bot, album: list[Message] = 
                 if len(grp) >= 2 and cat is not None:
                     media = []
                     for msg in grp:
-                        cap = msg.html_text or ""
-                        if utf16_len(cap) > 1024:
-                            cap = cap[:1024]
+                        cap = truncate_html_safe(msg.html_text or "", getattr(msg, "caption", None) or "", 1024)
                         media_item = create_input_media(msg, caption=cap if cap else None)
                         if media_item:
                             media.append(media_item)

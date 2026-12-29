@@ -1,6 +1,7 @@
 # handlers/thanks.py
 
 import asyncio
+import html
 import re
 
 from aiogram import Router, F
@@ -18,6 +19,18 @@ logger.info("[THANKS] thanks.py загружен")
 
 THANKS_WORDS = load_thanks_words()
 EMOJI_TRIGGERS = {"🙏", "🤝", "❤️", "💐"}
+_MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
+_bg_tasks: set[asyncio.Task] = set()
+
+
+async def _delete_later(msg: Message, delay: float, label: str) -> None:
+    """Deletes a message after a delay without blocking the handler."""
+    await asyncio.sleep(delay)
+    try:
+        await msg.delete()
+        logger.info(f"[THANKS] {label} удалено")
+    except Exception as e:
+        logger.warning(f"[THANKS] Не удалось удалить {label}: {e}")
 
 @router.message(F.chat.id == MEDPHYSPRO_GROUP_ID, F.reply_to_message)
 async def detect_thanks(message: Message):
@@ -49,24 +62,17 @@ async def show_top_thanked(message: Message):
         reply = await message.answer("Пока никто не получил благодарностей.")
         logger.info("[THANKS] Список благодарностей пуст")
     else:
-        lines = [f"🏆 ТОП-10 по благодарностям:"]
+        lines = ["🏆 <b>ТОП-10 по благодарностям:</b>"]
         for i, (name, count) in enumerate(top, 1):
-            lines.append(f"{i}. {name} — {count}")
-        reply = await message.answer("\n".join(lines))
+            rank = _MEDALS.get(i, f"{i}.")
+            safe_name = html.escape(str(name))
+            lines.append(f"{rank} {safe_name} — <b>{count}</b>")
+        reply = await message.answer("\n".join(lines), parse_mode="HTML")
         logger.info(f"[THANKS] Список ТОП-10 отправлен ({len(top)} записей)")
 
-    # ⏳ Удаление команды через 3 секунды
-    await asyncio.sleep(3)
-    try:
-        await message.delete()
-        logger.info(f"[THANKS] Команда /top10 удалена")
-    except Exception as e:
-        logger.warning(f"[THANKS] Не удалось удалить команду /top10: {e}")
-
-    # ⏳ Удаление ответа через 60 секунд
-    await asyncio.sleep(57)
-    try:
-        await reply.delete()
-        logger.info(f"[THANKS] Ответ по /top10 удалён")
-    except Exception as e:
-        logger.warning(f"[THANKS] Не удалось удалить ответ по /top10: {e}")
+    # Планируем автоудаление в фоне, не блокируя обработчик
+    cmd_task = asyncio.create_task(_delete_later(message, 3, "Команда /top10"))
+    reply_task = asyncio.create_task(_delete_later(reply, 60, "Ответ по /top10"))
+    for task in (cmd_task, reply_task):
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)

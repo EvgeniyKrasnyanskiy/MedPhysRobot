@@ -247,3 +247,69 @@ async def test_send_startup_notification(monkeypatch):
     monkeypatch.setattr(medphysbot, "LOG_CHANNEL_ID", -100777)
     bot.send_message.side_effect = RuntimeError("network down")
     await medphysbot.send_startup_notification(bot, logger)
+
+
+def test_init_db_schema_and_migration(tmp_path, monkeypatch):
+    import sqlite3
+    from utils import db
+
+    # 1. Fresh DB gets forwarded_news.group_msg_id and thanks table
+    fresh_db = str(tmp_path / "fresh" / "bot.db")
+    monkeypatch.setattr(db, "DB_PATH", fresh_db)
+    db.init_db()
+
+    conn = sqlite3.connect(fresh_db)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(forwarded_news)").fetchall()}
+        assert "group_msg_id" in cols
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "thanks" in tables
+    finally:
+        conn.close()
+
+    # 2. Legacy DB without group_msg_id is migrated cleanly
+    legacy_db = str(tmp_path / "legacy.db")
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute(
+            "CREATE TABLE forwarded_news (message_id INTEGER PRIMARY KEY, content_hash TEXT NOT NULL, forwarded_at TEXT)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(db, "DB_PATH", legacy_db)
+    db.init_db()
+
+    conn = sqlite3.connect(legacy_db)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(forwarded_news)").fetchall()}
+        assert "group_msg_id" in cols
+    finally:
+        conn.close()
+
+
+def test_html_safe_length_truncate_and_split():
+    from utils.sender import visible_html_utf16_len, truncate_html_safe, split_text_safe
+
+    sample = '<a href="https://example.com/very/long/path">Hi &amp; 😀</a>'
+    # Visible text is "Hi & 😀" -> 5 + 2 = 7 UTF-16 units
+    assert visible_html_utf16_len(sample) == 7
+
+    # Fits -> HTML preserved untouched
+    assert truncate_html_safe(sample, "Hi & 😀", 10) == sample
+
+    # Exceeds -> plain truncated + escaped + ellipsis, no broken tags
+    truncated = truncate_html_safe('<b>A &amp; B</b> <a href="https://x.com">hello</a>', "A & B hello", 6)
+    assert "<a" not in truncated
+    assert "<b>" not in truncated
+    assert "&amp;" in truncated
+    assert truncated.endswith("…")
+    assert visible_html_utf16_len(truncated) <= 6
+
+    # split_text_safe splits long HTML without leaving torn tags
+    long_html = '<b>' + ("word " * 300) + '</b>'
+    parts = split_text_safe(long_html, 1024, is_html=True)
+    assert len(parts) == 2
+    assert "<b>" not in parts[0] and "</b>" not in parts[1]
+    assert all(visible_html_utf16_len(p) <= 1024 for p in parts)

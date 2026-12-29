@@ -330,7 +330,11 @@ async def test_cmd_ban_uses_current_utc_not_plus_2h(monkeypatch):
 
     captured = {}
     monkeypatch.setattr(moderation, "extract_user_id_from_reply", lambda m: 456)
-    monkeypatch.setattr(moderation, "ban_user", lambda uid, banned_at: captured.update(uid=uid, banned_at=banned_at))
+    monkeypatch.setattr(
+        moderation,
+        "ban_user",
+        lambda uid, banned_at, reason=None: captured.update(uid=uid, banned_at=banned_at, reason=reason),
+    )
 
     bot = AsyncMock(spec=Bot)
     msg = MagicMock(
@@ -379,5 +383,104 @@ async def test_cmd_mute_invalid_format_uses_html_code(monkeypatch):
     assert "`" not in text
     assert "<code>" in text
     assert msg.reply.call_args[1]["parse_mode"] == "HTML"
+
+
+def test_parse_mute_args_and_ban_reason():
+    from handlers.moderation import parse_mute_args, parse_ban_reason
+
+    assert parse_mute_args("/mute") == (timedelta(hours=2), None, "2h")
+    assert parse_mute_args("/mute 30m") == (timedelta(minutes=30), None, "30m")
+    assert parse_mute_args("/mute 2h спам ссылками") == (timedelta(hours=2), "спам ссылками", "2h")
+    assert parse_mute_args("/mute badarg") == (None, None, "")
+    assert parse_ban_reason("/ban") is None
+    assert parse_ban_reason("/ban нарушение правил") == "нарушение правил"
+
+
+@pytest.mark.asyncio
+async def test_cmd_mute_and_ban_with_reasons_and_log_card(monkeypatch):
+    from aiogram.types import LinkPreviewOptions
+    from handlers import moderation
+
+    captured_mute = {}
+    captured_ban = {}
+    monkeypatch.setattr(moderation, "LOG_CHANNEL_ID", -100777)
+    monkeypatch.setattr(moderation, "extract_user_id_from_reply", lambda m: 456)
+    monkeypatch.setattr(
+        moderation,
+        "mute_user",
+        lambda uid, muted_until, reason=None: captured_mute.update(uid=uid, until=muted_until, reason=reason),
+    )
+    monkeypatch.setattr(
+        moderation,
+        "ban_user",
+        lambda uid, banned_at, reason=None: captured_ban.update(uid=uid, at=banned_at, reason=reason),
+    )
+
+    bot = AsyncMock(spec=Bot)
+    admin = User(id=123, is_bot=False, first_name="Admin", username="adm")
+
+    mute_msg = MagicMock(
+        spec=Message,
+        chat=MagicMock(id=moderation.ADMIN_GROUP_ID),
+        reply_to_message=MagicMock(spec=Message),
+        from_user=admin,
+        text="/mute 45m <флуд>",
+    )
+    mute_msg.reply = AsyncMock()
+    await moderation.cmd_mute(mute_msg, bot)
+
+    assert captured_mute["uid"] == 456
+    assert captured_mute["reason"] == "<флуд>"
+    assert "&lt;флуд&gt;" in mute_msg.reply.call_args[0][0]
+    # Last send_message call is LOG_CHANNEL_ID card
+    log_call = bot.send_message.call_args[1]
+    assert log_call["chat_id"] == -100777
+    assert log_call["link_preview_options"] == LinkPreviewOptions(is_disabled=True)
+    assert "&lt;флуд&gt;" in log_call["text"]
+    assert "(@adm)" in log_call["text"]
+
+    bot.send_message.reset_mock()
+    ban_msg = MagicMock(
+        spec=Message,
+        chat=MagicMock(id=moderation.ADMIN_GROUP_ID),
+        reply_to_message=MagicMock(spec=Message),
+        from_user=admin,
+        text="/ban реклама",
+    )
+    ban_msg.reply = AsyncMock()
+    await moderation.cmd_ban(ban_msg, bot)
+
+    assert captured_ban["uid"] == 456
+    assert captured_ban["reason"] == "реклама"
+    assert "реклама" in ban_msg.reply.call_args[0][0]
+    log_call = bot.send_message.call_args[1]
+    assert log_call["chat_id"] == -100777
+    assert "реклама" in log_call["text"]
+
+
+@pytest.mark.asyncio
+async def test_cmd_status_shows_reasons(monkeypatch):
+    from handlers import moderation
+
+    monkeypatch.setattr(moderation, "extract_user_id_from_reply", lambda m: 456)
+    monkeypatch.setattr(
+        moderation,
+        "get_user_status",
+        lambda uid: {
+            "banned": False,
+            "banned_at": None,
+            "ban_reason": None,
+            "muted": True,
+            "muted_until": "2026-12-30T10:00:00+00:00",
+            "mute_reason": "частый флуд",
+        },
+    )
+
+    msg = MagicMock(spec=Message, chat=MagicMock(id=moderation.ADMIN_GROUP_ID))
+    msg.answer = AsyncMock()
+    await moderation.cmd_status(msg)
+    text = msg.answer.call_args[0][0]
+    assert "частый флуд" in text
+    assert "30.12.2026 13:00 МСК" in text
 
 

@@ -163,9 +163,11 @@ async def main() -> None:
             #    of the while-loop pay only a dict-lookup cost.
             from handlers import moderation, start, help, relay, news_monitor, status, thanks
             from middlewares.album import AlbumMiddleware
+            from middlewares.throttling import ThrottlingMiddleware
 
             dp = Dispatcher(storage=storage)
             dp.message.outer_middleware(AlbumMiddleware())
+            dp.message.middleware(ThrottlingMiddleware())
             dp.include_router(moderation.router)
             dp.include_router(start.router)
             dp.include_router(help.router)

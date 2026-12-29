@@ -40,9 +40,17 @@ def init_db():
                 user_id INTEGER PRIMARY KEY,
                 banned INTEGER DEFAULT 0,
                 banned_at TEXT DEFAULT NULL,
-                muted_until TEXT DEFAULT NULL
+                muted_until TEXT DEFAULT NULL,
+                mute_reason TEXT DEFAULT NULL,
+                ban_reason TEXT DEFAULT NULL
             )
         """)
+        cursor.execute("PRAGMA table_info(moderation)")
+        mod_cols = {row[1] for row in cursor.fetchall()}
+        if "mute_reason" not in mod_cols:
+            cursor.execute("ALTER TABLE moderation ADD COLUMN mute_reason TEXT DEFAULT NULL")
+        if "ban_reason" not in mod_cols:
+            cursor.execute("ALTER TABLE moderation ADD COLUMN ban_reason TEXT DEFAULT NULL")
 
         # Таблица пересланных новостей
         cursor.execute("""
@@ -111,38 +119,38 @@ def mark_user_sent(user_id: int):
         """, (user_id,))
         conn.commit()
 
-def mute_user(user_id: int, muted_until: str):
-    logger.debug(f"[DB] mute_user: user_id={user_id}, until={muted_until}")
+def mute_user(user_id: int, muted_until: str, reason: str | None = None):
+    logger.debug(f"[DB] mute_user: user_id={user_id}, until={muted_until}, reason={reason!r}")
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            INSERT INTO moderation (user_id, muted_until)
-            VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET muted_until = ?
-        """, (user_id, muted_until, muted_until))
+            INSERT INTO moderation (user_id, muted_until, mute_reason)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET muted_until = ?, mute_reason = ?
+        """, (user_id, muted_until, reason, muted_until, reason))
         conn.commit()
 
 def unmute_user(user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("UPDATE moderation SET muted_until = NULL WHERE user_id = ?", (user_id,))
+        cursor.execute("UPDATE moderation SET muted_until = NULL, mute_reason = NULL WHERE user_id = ?", (user_id,))
         conn.commit()
 
-def ban_user(user_id: int, banned_at: str):
-    logger.debug(f"[DB] ban_user: user_id={user_id}, banned_at={banned_at}")
+def ban_user(user_id: int, banned_at: str, reason: str | None = None):
+    logger.debug(f"[DB] ban_user: user_id={user_id}, banned_at={banned_at}, reason={reason!r}")
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            INSERT INTO moderation (user_id, banned, banned_at)
-            VALUES (?, 1, ?)
-            ON CONFLICT(user_id) DO UPDATE SET banned = 1, banned_at = ?
-        """, (user_id, banned_at, banned_at))
+            INSERT INTO moderation (user_id, banned, banned_at, ban_reason)
+            VALUES (?, 1, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET banned = 1, banned_at = ?, ban_reason = ?
+        """, (user_id, banned_at, reason, banned_at, reason))
         conn.commit()
 
 def unban_user(user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("UPDATE moderation SET banned = 0, banned_at = NULL WHERE user_id = ?", (user_id,))
+        cursor.execute("UPDATE moderation SET banned = 0, banned_at = NULL, ban_reason = NULL WHERE user_id = ?", (user_id,))
         conn.commit()
 
 def is_banned(user_id: int) -> bool:
@@ -205,25 +213,31 @@ def get_user_status(user_id: int) -> dict:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT banned, banned_at, muted_until FROM moderation WHERE user_id = ?
+            SELECT banned, banned_at, muted_until, ban_reason, mute_reason FROM moderation WHERE user_id = ?
         """, (user_id,))
         result = cursor.fetchone()
 
     status = {
         "banned": False,
         "banned_at": None,
+        "ban_reason": None,
         "muted": False,
-        "muted_until": None
+        "muted_until": None,
+        "mute_reason": None,
     }
 
     if result:
         status["banned"] = result[0] == 1
         status["banned_at"] = result[1]
+        status["ban_reason"] = result[3]
         if result[2]:
             try:
-                muted_until = datetime.fromisoformat(result[2]).replace(tzinfo=timezone.utc)
+                muted_until = datetime.fromisoformat(result[2])
+                if muted_until.tzinfo is None:
+                    muted_until = muted_until.replace(tzinfo=timezone.utc)
                 status["muted"] = datetime.now(timezone.utc) < muted_until
                 status["muted_until"] = result[2]
+                status["mute_reason"] = result[4]
             except ValueError:
                 status["muted"] = False
 

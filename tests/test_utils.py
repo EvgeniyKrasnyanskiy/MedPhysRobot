@@ -313,3 +313,94 @@ def test_html_safe_length_truncate_and_split():
     assert len(parts) == 2
     assert "<b>" not in parts[0] and "</b>" not in parts[1]
     assert all(visible_html_utf16_len(p) <= 1024 for p in parts)
+
+
+def test_moderation_reasons_db_migration(tmp_path, monkeypatch):
+    import sqlite3
+    from utils import db
+
+    legacy_db = str(tmp_path / "legacy_mod.db")
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute(
+            "CREATE TABLE moderation (user_id INTEGER PRIMARY KEY, banned INTEGER DEFAULT 0, banned_at TEXT, muted_until TEXT)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(db, "DB_PATH", legacy_db)
+    db.init_db()
+
+    db.mute_user(10, "2099-01-01T00:00:00+00:00", reason="флуд")
+    status = db.get_user_status(10)
+    assert status["muted"] is True
+    assert status["mute_reason"] == "флуд"
+    db.unmute_user(10)
+    assert db.get_user_status(10)["mute_reason"] is None
+
+    db.ban_user(11, "2026-12-29T20:00:00+00:00", reason="спам")
+    status_ban = db.get_user_status(11)
+    assert status_ban["banned"] is True
+    assert status_ban["ban_reason"] == "спам"
+    db.unban_user(11)
+    assert db.get_user_status(11)["ban_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_throttling_middleware(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from aiogram import Bot
+    from aiogram.types import Message, Chat, User
+    from middlewares import throttling
+
+    muted = {}
+    logged = []
+    monkeypatch.setattr(throttling, "is_banned", lambda uid: False)
+    monkeypatch.setattr(throttling, "is_muted", lambda uid: False)
+    monkeypatch.setattr(
+        throttling,
+        "mute_user",
+        lambda uid, muted_until, reason=None: muted.update(uid=uid, until=muted_until, reason=reason),
+    )
+
+    async def fake_log(*args, **kwargs):
+        logged.append((args, kwargs))
+
+    monkeypatch.setattr("handlers.moderation.log_moderation_action", fake_log)
+
+    mw = throttling.ThrottlingMiddleware(rate_limit=5, window_seconds=5.0, mute_minutes=10)
+    handler = AsyncMock(return_value="ok")
+    user = User(id=777, is_bot=False, first_name="Spammer")
+    bot = AsyncMock(spec=Bot)
+
+    def make_msg(chat_type="private"):
+        m = MagicMock(spec=Message)
+        m.chat = Chat(id=777 if chat_type == "private" else -1001, type=chat_type)
+        m.from_user = user
+        m.bot = bot
+        m.answer = AsyncMock()
+        return m
+
+    # Non-private chats are never throttled
+    for _ in range(7):
+        assert await mw(handler, make_msg("supergroup"), {"bot": bot}) == "ok"
+    assert handler.call_count == 7
+    assert not muted
+
+    # First 5 private messages pass
+    handler.reset_mock()
+    for _ in range(5):
+        assert await mw(handler, make_msg("private"), {"bot": bot}) == "ok"
+    assert handler.call_count == 5
+    assert not muted
+
+    # 6th message triggers auto-mute and blocks handler
+    flood_msg = make_msg("private")
+    res = await mw(handler, flood_msg, {"bot": bot})
+    assert res is None
+    assert handler.call_count == 5
+    assert muted["uid"] == 777
+    assert "флуд" in muted["reason"].lower()
+    flood_msg.answer.assert_called_once()
+    assert len(logged) == 1

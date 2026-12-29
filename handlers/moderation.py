@@ -4,7 +4,7 @@ import html
 import re
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import LinkPreviewOptions, Message
+from aiogram.types import LinkPreviewOptions, Message, User
 from aiogram.filters import Command
 
 from utils.db import (
@@ -125,6 +125,66 @@ def parse_mute_duration(text: str) -> timedelta | None:
     return None
 
 
+def parse_mute_args(text: str | None) -> tuple[timedelta | None, str | None, str]:
+    """Parses '/mute [duration] [reason]'. Returns (duration, reason, duration_str)."""
+    if not text:
+        return timedelta(hours=2), None, "2h"
+
+    parts = text.split(maxsplit=2)
+    if len(parts) < 2 or not parts[1].strip():
+        return timedelta(hours=2), None, "2h"
+
+    duration_token = parts[1].strip()
+    duration = parse_mute_duration(f"/mute {duration_token}")
+    if duration is None:
+        return None, None, ""
+
+    reason = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
+    return duration, reason, duration_token
+
+
+def parse_ban_reason(text: str | None) -> str | None:
+    """Extracts optional reason from '/ban [reason]'."""
+    if not text:
+        return None
+    parts = text.split(maxsplit=1)
+    if len(parts) < 2:
+        return None
+    reason = parts[1].strip()
+    return reason or None
+
+
+async def log_moderation_action(
+    bot: Bot,
+    title: str,
+    target_user_id: int,
+    actor: User | None,
+    details: list[str] | None = None,
+) -> None:
+    """Sends a structured moderation card to LOG_CHANNEL_ID if configured."""
+    if LOG_CHANNEL_ID == -1:
+        return
+
+    actor_str = format_user_html(actor) if actor is not None else "🤖 Система (антифлуд)"
+    lines = [
+        title,
+        f'👤 Пользователь: <a href="tg://user?id={target_user_id}">ID {target_user_id}</a> (<code>{target_user_id}</code>)',
+    ]
+    if details:
+        lines.extend(details)
+    lines.append(f"🛡️ Инициатор: {actor_str}")
+
+    try:
+        await bot.send_message(
+            chat_id=LOG_CHANNEL_ID,
+            text="\n".join(lines),
+            parse_mode="HTML",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except Exception as exc:
+        logger.warning(f"[MOD] Не удалось отправить лог модерации в LOG_CHANNEL_ID: {exc}")
+
+
 # 🔇 /mute
 @router.message(F.chat.id == ADMIN_GROUP_ID, Command("mute", ignore_mention=True, ignore_case=True))
 async def cmd_mute(message: Message, bot: Bot):
@@ -142,11 +202,11 @@ async def cmd_mute(message: Message, bot: Bot):
         await reply_required(message, "/mute")
         return
 
-    duration = parse_mute_duration(message.text)
+    duration, reason, duration_str = parse_mute_args(message.text)
     if duration is None:
         info = await message.reply(
-            "❗ Неверный формат времени. Используйте: <code>/mute [время][m/h/d/w]</code>, "
-            "например <code>/mute 2h</code> или <code>/mute 30m</code>.",
+            "❗ Неверный формат времени. Используйте: <code>/mute [время][m/h/d/w] [причина]</code>, "
+            "например <code>/mute 2h спам</code> или <code>/mute 30m</code>.",
             parse_mode="HTML",
         )
         await asyncio.sleep(5)
@@ -159,24 +219,32 @@ async def cmd_mute(message: Message, bot: Bot):
 
     muted_until = (datetime.now(timezone.utc) + duration).isoformat()
     human_until = format_dt_human(muted_until)
-    mute_user(user_id, muted_until=muted_until)
+    mute_user(user_id, muted_until=muted_until, reason=reason)
 
-    duration_str = message.text.split(maxsplit=1)[1].strip() if len(message.text.split(maxsplit=1)) > 1 else "2h"
     safe_duration = html.escape(duration_str)
-    logger.info(f"[MOD] Замьючен user_id={user_id} до {muted_until} UTC (на {duration_str}), by={format_user_log(message.from_user)}")
+    reason_line = f"\n📝 Причина: <i>{html.escape(reason)}</i>" if reason else ""
+    logger.info(
+        f"[MOD] Замьючен user_id={user_id} до {muted_until} UTC (на {duration_str}), "
+        f"reason={reason!r}, by={format_user_log(message.from_user)}"
+    )
     await message.reply(
-        f"🔇 Пользователь {format_user_id_link(user_id)} замьючен до <b>{human_until}</b> (на <code>{safe_duration}</code>).",
+        f"🔇 Пользователь {format_user_id_link(user_id)} замьючен до <b>{human_until}</b> (на <code>{safe_duration}</code>).{reason_line}",
         parse_mode="HTML",
     )
 
     try:
         await bot.send_message(
             user_id,
-            f"🔇 Вы были временно замьючены до <b>{human_until}</b> (на <code>{safe_duration}</code>).",
+            f"🔇 Вы были временно замьючены до <b>{human_until}</b> (на <code>{safe_duration}</code>).{reason_line}",
             parse_mode="HTML",
         )
     except Exception as e:
         logger.warning(f"[MOD] Не удалось отправить уведомление user_id={user_id}: {e}")
+
+    log_details = [f"⏳ До: <b>{human_until}</b> (<code>{safe_duration}</code>)"]
+    if reason:
+        log_details.append(f"📝 Причина: <i>{html.escape(reason)}</i>")
+    await log_moderation_action(bot, "🔇 <b>Пользователь замьючен</b>", user_id, message.from_user, log_details)
 
 
 
@@ -206,6 +274,8 @@ async def cmd_unmute(message: Message, bot: Bot):
     except Exception as e:
         logger.warning(f"[MOD] Не удалось отправить уведомление user_id={user_id}: {e}")
 
+    await log_moderation_action(bot, "🔊 <b>Пользователь размьючен</b>", user_id, message.from_user)
+
 
 # 🚫 /ban
 @router.message(F.chat.id == ADMIN_GROUP_ID, Command("ban", ignore_mention=True, ignore_case=True))
@@ -224,24 +294,34 @@ async def cmd_ban(message: Message, bot: Bot):
         await reply_required(message, "/ban")
         return
 
+    reason = parse_ban_reason(message.text)
     banned_at = datetime.now(timezone.utc).isoformat()
     human_banned_at = format_dt_human(banned_at)
-    ban_user(user_id, banned_at=banned_at)
+    ban_user(user_id, banned_at=banned_at, reason=reason)
 
-    logger.info(f"[MOD] Забанен user_id={user_id} в {banned_at} UTC, by={format_user_log(message.from_user)}")
+    reason_line = f"\n📝 Причина: <i>{html.escape(reason)}</i>" if reason else ""
+    logger.info(
+        f"[MOD] Забанен user_id={user_id} в {banned_at} UTC, "
+        f"reason={reason!r}, by={format_user_log(message.from_user)}"
+    )
     await message.reply(
-        f"🚫 Пользователь {format_user_id_link(user_id)} заблокирован ({human_banned_at}).",
+        f"🚫 Пользователь {format_user_id_link(user_id)} заблокирован ({human_banned_at}).{reason_line}",
         parse_mode="HTML",
     )
 
     try:
         await bot.send_message(
             user_id,
-            f"🚫 Вы были заблокированы ({human_banned_at}).",
+            f"🚫 Вы были заблокированы ({human_banned_at}).{reason_line}",
             parse_mode="HTML",
         )
     except Exception as e:
         logger.warning(f"[MOD] Не удалось отправить уведомление user_id={user_id}: {e}")
+
+    log_details = [f"🕒 Время: <b>{human_banned_at}</b>"]
+    if reason:
+        log_details.append(f"📝 Причина: <i>{html.escape(reason)}</i>")
+    await log_moderation_action(bot, "🚫 <b>Пользователь заблокирован</b>", user_id, message.from_user, log_details)
 
 
 # ✅ /unban
@@ -270,6 +350,8 @@ async def cmd_unban(message: Message, bot: Bot):
     except Exception as e:
         logger.warning(f"[MOD] Не удалось отправить уведомление user_id={user_id}: {e}")
 
+    await log_moderation_action(bot, "✅ <b>Пользователь разблокирован</b>", user_id, message.from_user)
+
 
 # ❓ /status
 @router.message(F.chat.id == ADMIN_GROUP_ID, Command("status", ignore_mention=True, ignore_case=True))
@@ -294,16 +376,20 @@ async def cmd_status(message: Message):
 
     if status.get("banned"):
         banned_at = format_dt_human(status.get("banned_at"))
+        ban_reason = status.get("ban_reason")
+        reason_line = f"\n📝 Причина: <i>{html.escape(ban_reason)}</i>" if ban_reason else ""
         await message.answer(
-            f"🚫 Пользователь {format_user_id_link(user_id)} заблокирован с <b>{banned_at}</b>.",
+            f"🚫 Пользователь {format_user_id_link(user_id)} заблокирован с <b>{banned_at}</b>.{reason_line}",
             parse_mode="HTML",
         )
         return
 
     if status.get("muted"):
         muted_until = format_dt_human(status.get("muted_until"))
+        mute_reason = status.get("mute_reason")
+        reason_line = f"\n📝 Причина: <i>{html.escape(mute_reason)}</i>" if mute_reason else ""
         await message.answer(
-            f"🔇 Пользователь {format_user_id_link(user_id)} замьючен до <b>{muted_until}</b>.",
+            f"🔇 Пользователь {format_user_id_link(user_id)} замьючен до <b>{muted_until}</b>.{reason_line}",
             parse_mode="HTML",
         )
         return

@@ -30,12 +30,14 @@ git push origin main
 # Проверить текущие cron-задачи на сервере
 crontab -l
 
-# Сделать скрипт исполняемым и добавить запуск каждые 5 минут
+# Сделать скрипт исполняемым и добавить запуск каждые 2 минуты
 chmod +x /root/projects/MedPhysRobot/scripts/deploy_medphys_bot.sh
-(crontab -l 2>/dev/null; echo "*/5 * * * * /root/projects/MedPhysRobot/scripts/deploy_medphys_bot.sh >> /var/log/medphys_deploy.log 2>&1") | crontab -
+(crontab -l 2>/dev/null; echo "*/2 * * * * /root/projects/MedPhysRobot/scripts/deploy_medphys_bot.sh >> /var/log/medphys_deploy.log 2>&1") | crontab -
 ```
 
-После активации вручную делать `git pull` на сервере не нужно — достаточно прогнать `pytest` локально и выполнить `git push origin main` (изменения применятся в течение 5 минут).
+Расписание хранится в переменной `cron_schedule` внутри [deploy_medphys_bot.sh](../../scripts/deploy_medphys_bot.sh) — при изменении через GitHub скрипт сам синхронизирует свою строку в `crontab` на следующем запуске после `git pull`, не затрагивая остальные задачи.
+
+После активации вручную делать `git pull` на сервере не нужно — достаточно прогнать `pytest` локально и выполнить `git push origin main` (изменения применятся в течение 2 минут).
 
 Проверка логов автодеплоя и ручной запуск скрипта:
 

@@ -2,7 +2,7 @@
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message, MessageEntity, InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio, InputMediaAnimation
+from aiogram.types import Message, MessageEntity, LinkPreviewOptions, InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio, InputMediaAnimation
 from aiogram.client.default import Default
 from utils.logger import get_logger
 
@@ -82,7 +82,8 @@ async def send_content_to_group(
     prefix_entities: list[MessageEntity] | None = None,
     suffix: str = "",
     thread_id: int | None = None,
-    parse_mode: str | None = "HTML"
+    parse_mode: str | None = "HTML",
+    disable_web_page_preview: bool = False,
 ) -> list[Message]:
     """
     Универсальная пересылка сообщений в группу.
@@ -95,6 +96,12 @@ async def send_content_to_group(
     def add_thread(kwargs: dict):
         if thread_id is not None:
             kwargs["message_thread_id"] = int(thread_id)
+        return kwargs
+
+    def add_text_kwargs(kwargs: dict):
+        add_thread(kwargs)
+        if disable_web_page_preview:
+            kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
         return kwargs
 
     raw_content = ""
@@ -140,7 +147,7 @@ async def send_content_to_group(
             )
             sent_messages.append(sent)
             if suffix and (utf16_len(base_text) > MAX_CAPTION or not base_text.endswith(suffix)):
-                extra = await bot.send_message(chat_id=chat_id, text=suffix, **add_thread({}))
+                extra = await bot.send_message(chat_id=chat_id, text=suffix, **add_text_kwargs({}))
                 sent_messages.append(extra)
             return sent_messages
 
@@ -172,7 +179,7 @@ async def send_content_to_group(
                     text=base_text,
                     entities=entities,
                     parse_mode=parse_mode,
-                    **add_thread({})
+                    **add_text_kwargs({})
                 )
                 sent_messages.append(sent)
                 logger.info("[SENDER] Использован send_message (text)")
@@ -214,7 +221,7 @@ async def send_content_to_group(
                                 text=chunk,
                                 entities=chunk_entities,
                                 parse_mode=parse_mode,
-                                **add_thread({})
+                                **add_text_kwargs({})
                             )
                             sent_messages.append(extra)
                     elif message.video_note:
@@ -225,7 +232,7 @@ async def send_content_to_group(
                                 text=chunk,
                                 entities=chunk_entities,
                                 parse_mode=parse_mode,
-                                **add_thread({})
+                                **add_text_kwargs({})
                             )
                             sent_messages.append(extra)
                     else:
@@ -236,7 +243,7 @@ async def send_content_to_group(
                         text=chunk, 
                         entities=chunk_entities, 
                         parse_mode=parse_mode,
-                        **add_thread({})
+                        **add_text_kwargs({})
                     )
 
                 if sent:
@@ -251,7 +258,7 @@ async def send_content_to_group(
                     text=chunk,
                     entities=chunk_entities if not parse_mode else None,
                     parse_mode=parse_mode,
-                    **add_thread({})
+                    **add_text_kwargs({})
                 )
                 sent_messages.append(sent)
 
@@ -283,7 +290,7 @@ async def send_content_to_group(
                 extra = await bot.send_message(
                     chat_id=chat_id,
                     text=suffix,
-                    **add_thread({})
+                    **add_text_kwargs({})
                 )
                 sent_messages.append(extra)
 

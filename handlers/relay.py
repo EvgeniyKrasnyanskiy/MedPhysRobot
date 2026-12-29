@@ -2,6 +2,7 @@
 
 import html
 from aiogram import Router, F, Bot
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, MessageEntity, InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio, User
 
 from typing import List
@@ -15,19 +16,53 @@ router = Router()
 logger = get_logger("relay")
 logger.info("[RELAY] relay.py загружен")
 
-from aiogram.utils.formatting import as_list, Text, Bold, TextLink, Code
-
-def format_header(user: User) -> str:
-    """Форматирует заголовок с данными пользователя для админ-группы в HTML."""
+def format_header(user: User, edited: bool = False) -> str:
+    """Formats the user header with a 1-click profile link in HTML for the admin group."""
+    safe_name = html.escape(user.full_name)
+    profile_link = f'<a href="tg://user?id={user.id}">{safe_name}</a>'
     username = f" (@{html.escape(user.username)})" if user.username else ""
-    header_content = as_list(
-        Text("📨 "),
-        Bold("Сообщение от ", TextLink(user.full_name, url=f"tg://user?id={user.id}")),
-        Text(username, "\nID: "),
-        Code(str(user.id)),
-        Text("\n\n")
-    )
-    return header_content.as_html()
+    icon = "✏️" if edited else "📨"
+    edited_tag = " <i>(отредактировано)</i>" if edited else ""
+    return f"{icon} <b>{profile_link}</b>{username}{edited_tag}\nID: <code>{user.id}</code>\n\n"
+
+
+def _header_plain_utf16_len(user: User, edited: bool = False) -> int:
+    """Returns visible UTF-16 length of the rendered header (excluding HTML tags)."""
+    username = f" (@{user.username})" if user.username else ""
+    icon = "✏️" if edited else "📨"
+    edited_tag = " (отредактировано)" if edited else ""
+    plain = f"{icon} {user.full_name}{username}{edited_tag}\nID: {user.id}\n\n"
+    return utf16_len(plain)
+
+
+def _truncate_utf16(text: str, max_units: int) -> str:
+    """Truncates plain text to at most max_units UTF-16 code units."""
+    if max_units <= 0:
+        return ""
+    if utf16_len(text) <= max_units:
+        return text
+    units = 0
+    chars: list[str] = []
+    for ch in text:
+        ch_units = 2 if ord(ch) > 0xFFFF else 1
+        if units + ch_units > max_units:
+            break
+        chars.append(ch)
+        units += ch_units
+    return "".join(chars)
+
+
+def build_edited_content(user: User, body_html: str, plain_body: str, limit: int) -> str:
+    """Combines the edited relay header with message body while respecting Telegram UTF-16 limits."""
+    header_html = format_header(user, edited=True)
+    if not plain_body and not body_html:
+        return header_html.rstrip("\n")
+    header_len = _header_plain_utf16_len(user, edited=True)
+    if header_len + utf16_len(plain_body) <= limit:
+        return header_html + body_html
+    available = max(0, limit - header_len - 1)
+    truncated_plain = _truncate_utf16(plain_body, available)
+    return header_html + html.escape(truncated_plain) + "…"
 
 
 async def relay_content(message: Message, bot: Bot, header_html: str = "") -> List[Message]:
@@ -218,7 +253,7 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
                         is_first_group = False
 
         # 🔁 Пересланное сообщение
-        elif message.forward_from_chat or message.forward_from:
+        elif message.forward_origin or message.forward_from_chat or message.forward_from:
             # Сначала шлем заголовок, т.к. forward не позволяет менять текст
             intro = await bot.send_message(chat_id=ADMIN_GROUP_ID, text=header_html, parse_mode="HTML")
             forwarded = await bot.forward_message(
@@ -226,13 +261,15 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
                 from_chat_id=message.chat.id,
                 message_id=message.message_id
             )
+            save_mapping(intro.message_id, user.id, message.message_id)
             save_mapping(forwarded.message_id, user.id, message.message_id)
 
         # 📦 Всё остальное (единичные сообщения)
         else:
             sent_list = await relay_content(message, bot, header_html=header_html)
             if sent_list:
-                save_mapping(sent_list[0].message_id, user.id, message.message_id)
+                for s_msg in sent_list:
+                    save_mapping(s_msg.message_id, user.id, message.message_id)
                 logger.info(f"[RELAY] Контент от {user.id} ({user.full_name})")
 
         await message.answer("✅ Ваше сообщение получено!")
@@ -309,34 +346,60 @@ async def handle_group_reply(message: Message, bot: Bot, album: list[Message] = 
 
 @router.edited_message(F.chat.type == "private")
 async def handle_edited_private_message(message: Message, bot: Bot):
-    admin_msg_id = get_admin_msg_id(message.from_user.id, message.message_id)
+    user = message.from_user
+    if is_banned(user.id) or is_muted(user.id):
+        return
+
+    admin_msg_id = get_admin_msg_id(user.id, message.message_id)
     if not admin_msg_id:
-        logger.warning(f"[RELAY] Нет admin_msg_id для user_id={message.from_user.id}, msg_id={message.message_id}")
+        logger.warning(f"[RELAY] Нет admin_msg_id для user_id={user.id}, msg_id={message.message_id}")
         try:
             await message.reply("⚠️ К сожалению, это сообщение слишком старое (или связь была очищена), и я не могу синхронизировать правки.")
-        except:
+        except Exception:
             pass
         return
 
+    has_caption_media = bool(
+        message.photo or message.video or message.document
+        or message.audio or message.voice or message.animation
+    )
+
     try:
-        if message.caption is not None and (message.photo or message.video or message.document):
+        if has_caption_media:
+            new_caption = build_edited_content(
+                user=user,
+                body_html=message.html_text or "",
+                plain_body=message.caption or "",
+                limit=1024,
+            )
             await bot.edit_message_caption(
                 chat_id=ADMIN_GROUP_ID,
                 message_id=admin_msg_id,
-                caption=f"(отредактировано)\n{message.html_text}",
+                caption=new_caption,
                 parse_mode="HTML"
             )
         elif message.text:
+            new_text = build_edited_content(
+                user=user,
+                body_html=message.html_text or "",
+                plain_body=message.text or "",
+                limit=4096,
+            )
             await bot.edit_message_text(
                 chat_id=ADMIN_GROUP_ID,
                 message_id=admin_msg_id,
-                text=f"(отредактировано)\n{message.html_text}",
+                text=new_text,
                 parse_mode="HTML"
             )
         else:
-            logger.warning(f"[RELAY] Не удалось обновить сообщение от {message.from_user.id}: нет text/caption")
+            logger.warning(f"[RELAY] Не удалось обновить сообщение от {user.id}: нет text/caption")
             return
-        logger.info(f"[RELAY] Обновлено сообщение от {message.from_user.id}")
+        logger.info(f"[RELAY] Обновлено сообщение от {user.id}")
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e).lower():
+            logger.debug(f"[RELAY] Сообщение от {user.id} не изменилось (message is not modified)")
+            return
+        logger.error(f"[RELAY] Ошибка Telegram при обновлении сообщения: {e}")
     except Exception as e:
         logger.error(f"[RELAY] Ошибка при обновлении сообщения: {e}")
 
@@ -353,8 +416,12 @@ async def handle_admin_edit(message: Message, bot: Bot):
         return
 
     user_id, user_msg_id = result
+    has_caption_media = bool(
+        message.photo or message.video or message.document
+        or message.audio or message.voice or message.animation
+    )
     try:
-        if message.caption is not None and (message.photo or message.video or message.document):
+        if message.caption is not None and has_caption_media:
             await bot.edit_message_caption(
                 chat_id=user_id,
                 message_id=user_msg_id,
@@ -372,6 +439,11 @@ async def handle_admin_edit(message: Message, bot: Bot):
             logger.warning(f"[RELAY] Не удалось обновить ответ для {user_id}: нет text/caption")
             return
         logger.info(f"[RELAY] Редактированный ответ обновлён для пользователя {user_id}")
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e).lower():
+            logger.debug(f"[RELAY] Ответ для {user_id} не изменился (message is not modified)")
+            return
+        logger.error(f"[RELAY] Ошибка Telegram при редактировании ответа: {e}")
     except Exception as e:
         logger.error(f"[RELAY] Ошибка редактирования ответа: {e}")
 

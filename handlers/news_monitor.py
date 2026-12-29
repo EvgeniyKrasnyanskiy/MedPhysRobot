@@ -6,7 +6,7 @@ import hashlib
 from datetime import timedelta, datetime, timezone
 
 from aiogram import Router, Bot
-from aiogram.types import Message
+from aiogram.types import Message, LinkPreviewOptions
 from aiogram.exceptions import TelegramBadRequest
 from utils.config import MEDPHYSPRO_CHANNEL_ID, MEDPHYSPRO_GROUP_ID, DB_PATH, MEDPHYSPRO_CHANNEL_USERNAME
 from utils.logger import get_logger
@@ -102,7 +102,8 @@ async def forward_news(message: Message, bot: Bot):
             bot=bot,
             chat_id=MEDPHYSPRO_GROUP_ID,
             thread_id=thread_id,
-            suffix=suffix
+            suffix=suffix,
+            disable_web_page_preview=True,
         )
 
         if not sent_messages:
@@ -153,7 +154,8 @@ async def handle_edited_news(message: Message, bot: Bot):
                 chat_id=MEDPHYSPRO_GROUP_ID,
                 message_id=group_msg_id,
                 text=text,
-                parse_mode="HTML"
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
         elif message.caption:
             caption = message.html_text

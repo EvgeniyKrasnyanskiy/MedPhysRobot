@@ -479,3 +479,188 @@ async def test_handle_private_message_single_saves_all_parts(monkeypatch):
 
     assert saved == [(8001, 556, 71), (8002, 556, 71)]
 
+
+def test_admin_and_confirm_keyboards():
+    from handlers.relay import build_admin_keyboard, build_confirm_keyboard
+
+    kb = build_admin_keyboard(123, "ivan_u")
+    assert len(kb.inline_keyboard) == 2
+    assert kb.inline_keyboard[0][0].callback_data == "adm:ch:123"
+    assert kb.inline_keyboard[0][1].callback_data == "adm:pro:123"
+    assert kb.inline_keyboard[1][0].url == "https://t.me/ivan_u"
+    assert kb.inline_keyboard[1][1].callback_data == "adm:mute:123"
+    assert kb.inline_keyboard[1][2].callback_data == "adm:ban:123"
+
+    kb_no_user = build_admin_keyboard(456, None)
+    assert kb_no_user.inline_keyboard[1][0].url == "tg://user?id=456"
+
+    kb_no_profile = build_admin_keyboard(456, None, include_profile=False)
+    assert len(kb_no_profile.inline_keyboard[1]) == 2
+    assert all(b.url is None for b in kb_no_profile.inline_keyboard[1])
+
+    # Option 1 confirmation keyboard offers both Anonymous and With Author Name
+    confirm_ch = build_confirm_keyboard("ch", 123)
+    assert confirm_ch.inline_keyboard[0][0].callback_data == "adm_ok:ch_anon:123"
+    assert confirm_ch.inline_keyboard[0][1].callback_data == "adm_ok:ch_named:123"
+    assert confirm_ch.inline_keyboard[1][0].callback_data == "adm_no:123"
+
+    confirm_mute = build_confirm_keyboard("mute", 123)
+    assert confirm_mute.inline_keyboard[0][0].callback_data == "adm_ok:mute:123"
+    assert confirm_mute.inline_keyboard[0][1].callback_data == "adm_no:123"
+
+
+@pytest.mark.asyncio
+async def test_send_relayed_with_keyboard_privacy_fallback(monkeypatch):
+    from handlers import relay
+    from aiogram.exceptions import TelegramBadRequest
+    from unittest.mock import AsyncMock, MagicMock
+
+    calls = []
+
+    async def fake_relay(message, bot, header_html="", reply_markup=None):
+        calls.append(reply_markup)
+        if len(calls) == 1:
+            raise TelegramBadRequest(
+                message="Bad Request: BUTTON_USER_PRIVACY_RESTRICTED",
+                method=MagicMock(),
+            )
+        return [MagicMock(message_id=101)]
+
+    monkeypatch.setattr(relay, "relay_content", fake_relay)
+
+    user = User(id=777, is_bot=False, first_name="PrivateUser")
+    result = await relay.send_relayed_with_keyboard(MagicMock(spec=Message), AsyncMock(), "header", user)
+
+    assert len(result) == 1
+    assert len(calls) == 2
+    # First attempt had profile button, retry dropped only profile button
+    assert any(b.text == "👤 Профиль" for row in calls[0].inline_keyboard for b in row)
+    assert all(b.text != "👤 Профиль" for row in calls[1].inline_keyboard for b in row)
+    assert any(b.text == "📢 В канал" for row in calls[1].inline_keyboard for b in row)
+
+
+@pytest.mark.asyncio
+async def test_admin_callbacks_publish_anon_and_named(monkeypatch):
+    from handlers import relay
+    from unittest.mock import AsyncMock, MagicMock
+
+    sent_calls = []
+
+    async def fake_send(**kwargs):
+        sent_calls.append(kwargs)
+        return [MagicMock(message_id=501)]
+
+    monkeypatch.setattr(relay, "send_content_to_group", fake_send)
+    monkeypatch.setattr(relay, "LOG_CHANNEL_ID", -100999)
+    monkeypatch.setattr(relay, "MEDPHYSPRO_CHANNEL_USERNAME", "MedPhysProChannel")
+    monkeypatch.setattr(relay, "resolve_topic_id_by_text", lambda txt: 24870 if "#дозиметрия" in txt else None)
+
+    admin = User(id=99, is_bot=False, first_name="Mod", username="mod_u")
+    msg = MagicMock(
+        spec=Message,
+        message_id=44,
+        text="📨 Иван (@ivan_u)\nID: 123\n\nНовый материал #дозиметрия",
+        caption=None,
+        html_text='📨 <b><a href="tg://user?id=123">Иван</a></b> (@ivan_u)\nID: <code>123</code>\n\nНовый материал #дозиметрия',
+        photo=None,
+        video=None,
+        document=None,
+        audio=None,
+        voice=None,
+        animation=None,
+        sticker=None,
+        video_note=None,
+    )
+    msg.edit_reply_markup = AsyncMock()
+    msg.reply = AsyncMock()
+    bot = AsyncMock()
+
+    # 1. Prompt
+    cb_prompt = MagicMock(data="adm:ch:123", message=msg, from_user=admin, answer=AsyncMock())
+    await relay.handle_admin_action_prompt(cb_prompt)
+    confirm_kb = msg.edit_reply_markup.call_args[1]["reply_markup"]
+    assert confirm_kb.inline_keyboard[0][0].callback_data == "adm_ok:ch_anon:123"
+    assert confirm_kb.inline_keyboard[0][1].callback_data == "adm_ok:ch_named:123"
+
+    # 2. Cancel restores admin keyboard
+    msg.edit_reply_markup.reset_mock()
+    cb_cancel = MagicMock(data="adm_no:123", message=msg, from_user=admin, answer=AsyncMock())
+    await relay.handle_admin_action_cancel(cb_cancel)
+    restored = msg.edit_reply_markup.call_args[1]["reply_markup"]
+    assert restored.inline_keyboard[0][0].callback_data == "adm:ch:123"
+    assert restored.inline_keyboard[1][0].url == "https://t.me/ivan_u"
+
+    # 3. Publish anonymously to channel — no author, no ID, no reply_markup
+    cb_anon = MagicMock(data="adm_ok:ch_anon:123", message=msg, from_user=admin, answer=AsyncMock())
+    await relay.handle_admin_action_confirm(cb_anon, bot)
+    assert sent_calls[-1]["chat_id"] == relay.MEDPHYSPRO_CHANNEL_ID
+    assert sent_calls[-1]["override_html"] == "Новый материал #дозиметрия"
+    assert "Иван" not in sent_calls[-1]["override_html"]
+    assert "123" not in sent_calls[-1]["override_html"]
+    assert "reply_markup" not in sent_calls[-1]
+
+    # 4. Publish with clean author name to PRO-group — routed by clean hashtag, no ID/@username
+    cb_named = MagicMock(data="adm_ok:pro_named:123", message=msg, from_user=admin, answer=AsyncMock())
+    await relay.handle_admin_action_confirm(cb_named, bot)
+    assert sent_calls[-1]["chat_id"] == relay.MEDPHYSPRO_GROUP_ID
+    assert sent_calls[-1]["thread_id"] == 24870
+    assert sent_calls[-1]["override_html"] == "Новый материал #дозиметрия\n\nАвтор: Иван"
+    assert "@ivan_u" not in sent_calls[-1]["override_html"]
+    assert "123" not in sent_calls[-1]["override_html"]
+
+
+@pytest.mark.asyncio
+async def test_admin_callbacks_quick_mute_and_ban(monkeypatch):
+    from handlers import relay
+    from unittest.mock import AsyncMock, MagicMock
+
+    muted = {}
+    banned = {}
+    logged = []
+
+    monkeypatch.setattr(
+        relay,
+        "mute_user",
+        lambda uid, muted_until, reason=None: muted.update(uid=uid, until=muted_until, reason=reason),
+    )
+    monkeypatch.setattr(
+        relay,
+        "ban_user",
+        lambda uid, banned_at, reason=None: banned.update(uid=uid, at=banned_at, reason=reason),
+    )
+
+    async def fake_log(*args, **kwargs):
+        logged.append((args, kwargs))
+
+    monkeypatch.setattr(relay, "log_moderation_action", fake_log)
+
+    admin = User(id=99, is_bot=False, first_name="Mod")
+    msg = MagicMock(
+        spec=Message,
+        text="📨 User\nID: 123\n\nspam",
+        caption=None,
+        html_text='📨 <b><a href="tg://user?id=123">User</a></b>\nID: <code>123</code>\n\nspam',
+        photo=None,
+        video=None,
+        document=None,
+        audio=None,
+        voice=None,
+        animation=None,
+        sticker=None,
+        video_note=None,
+    )
+    msg.edit_reply_markup = AsyncMock()
+    msg.reply = AsyncMock()
+    bot = AsyncMock()
+
+    cb_mute = MagicMock(data="adm_ok:mute:123", message=msg, from_user=admin, answer=AsyncMock())
+    await relay.handle_admin_action_confirm(cb_mute, bot)
+    assert muted["uid"] == 123
+    assert "Быстрый мут" in muted["reason"]
+
+    cb_ban = MagicMock(data="adm_ok:ban:123", message=msg, from_user=admin, answer=AsyncMock())
+    await relay.handle_admin_action_confirm(cb_ban, bot)
+    assert banned["uid"] == 123
+    assert "Быстрый бан" in banned["reason"]
+    assert len(logged) == 2
+

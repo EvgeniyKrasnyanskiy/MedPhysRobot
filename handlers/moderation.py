@@ -27,7 +27,7 @@ from utils.logger import format_user_html, format_user_log, get_logger
 from datetime import datetime, timedelta, timezone
 import asyncio
 
-from utils.sender import send_content_to_group
+from utils.sender import send_content_to_group, strip_relay_header_html
 from utils.topics import resolve_topic_id_by_keywords
 
 router = Router()
@@ -436,7 +436,10 @@ async def send_to_pro_group(message: Message, args: str = ""):
                 reply.animation
             )
 
+            reply_from = getattr(reply, "from_user", None)
             new_text = reply.html_text or ""
+            if reply_from and message.bot and reply_from.id == message.bot.id:
+                new_text = strip_relay_header_html(new_text)
 
             if has_media:
                 await message.bot.edit_message_caption(
@@ -483,18 +486,31 @@ async def send_to_pro_group(message: Message, args: str = ""):
     else:
         # Стандартный режим отправки нового сообщения в PRO-группу
         try:
-            tid = resolve_topic_id_by_keywords(message.reply_to_message)
+            reply = message.reply_to_message
+            reply_from = getattr(reply, "from_user", None)
+            override_html = None
+            text_override = None
+            if reply_from and message.bot and reply_from.id == message.bot.id:
+                override_html = strip_relay_header_html(reply.html_text or "")
+                text_override = html.unescape(re.sub(r"<[^>]+>", "", override_html))
+
+            tid = (
+                resolve_topic_id_by_keywords(reply, text_override=text_override)
+                if text_override is not None
+                else resolve_topic_id_by_keywords(reply)
+            )
             if tid is None and MEDPHYSPRO_GROUP_TOPIC_ID and int(MEDPHYSPRO_GROUP_TOPIC_ID) > 0:
                 tid = MEDPHYSPRO_GROUP_TOPIC_ID
             suffix = ""
-            logger.info(f"[MOD] send_to_pro_group: tid={tid}, suffix='{suffix}', reply_type={message.reply_to_message.content_type}")
+            logger.info(f"[MOD] send_to_pro_group: tid={tid}, suffix='{suffix}', reply_type={reply.content_type}")
 
             sent_messages = await send_content_to_group(
-                message=message.reply_to_message,
+                message=reply,
                 bot=message.bot,
                 chat_id=MEDPHYSPRO_GROUP_ID,
                 thread_id=tid,
-                suffix=suffix
+                suffix=suffix,
+                override_html=override_html,
             )
 
             if not sent_messages:
@@ -604,7 +620,10 @@ async def send_to_channel(message: Message, args: str):
                 reply.animation
             )
 
+            reply_from = getattr(reply, "from_user", None)
             new_text = reply.html_text or ""
+            if reply_from and message.bot and reply_from.id == message.bot.id:
+                new_text = strip_relay_header_html(new_text)
 
             if has_media:
                 await message.bot.edit_message_caption(
@@ -651,10 +670,17 @@ async def send_to_channel(message: Message, args: str):
     else:
         # Стандартный режим отправки нового сообщения
         try:
+            reply = message.reply_to_message
+            reply_from = getattr(reply, "from_user", None)
+            override_html = None
+            if reply_from and message.bot and reply_from.id == message.bot.id:
+                override_html = strip_relay_header_html(reply.html_text or "")
+
             sent_messages = await send_content_to_group(
-                message=message.reply_to_message,
+                message=reply,
                 bot=message.bot,
                 chat_id=MEDPHYSPRO_CHANNEL_ID,
+                override_html=override_html,
             )
 
             if not sent_messages:

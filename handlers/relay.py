@@ -1,16 +1,62 @@
 # handlers/relay.py
 
 import html
+import re
+from datetime import datetime, timedelta, timezone
+from typing import List
+
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message, MessageEntity, InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio, User
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+    LinkPreviewOptions,
+    Message,
+    MessageEntity,
+    User,
+)
 
-from typing import List
-from utils.config import ADMIN_GROUP_ID
-from utils.db import save_mapping, get_user_by_forwarded, is_banned, is_muted, get_admin_msg_id, get_user_reply_msg, \
-    save_reply_mapping
-from utils.logger import format_user_log, get_logger
-from utils.sender import send_content_to_group, shift_entities, truncate_html_safe, utf16_len, visible_html_utf16_len
+from handlers.moderation import (
+    format_dt_human,
+    log_moderation_action,
+    make_channel_post_link,
+    make_group_post_link,
+)
+from utils.config import (
+    ADMIN_GROUP_ID,
+    LOG_CHANNEL_ID,
+    MEDPHYSPRO_CHANNEL_ID,
+    MEDPHYSPRO_CHANNEL_USERNAME,
+    MEDPHYSPRO_GROUP_ID,
+    MEDPHYSPRO_GROUP_TOPIC_ID,
+)
+from utils.db import (
+    ban_user,
+    get_admin_msg_id,
+    get_user_by_forwarded,
+    get_user_reply_msg,
+    is_banned,
+    is_muted,
+    mute_user,
+    save_mapping,
+    save_reply_mapping,
+)
+from utils.logger import format_user_html, format_user_log, get_logger
+from utils.sender import (
+    extract_relay_author_name,
+    send_content_to_group,
+    shift_entities,
+    strip_relay_header_html,
+    truncate_html_safe,
+    utf16_len,
+    visible_html_utf16_len,
+)
+from utils.topics import resolve_topic_id_by_text
 
 router = Router()
 logger = get_logger("relay")
@@ -65,15 +111,137 @@ def build_edited_content(user: User, body_html: str, plain_body: str, limit: int
     return header_html + html.escape(truncated_plain) + "…"
 
 
-async def relay_content(message: Message, bot: Bot, header_html: str = "") -> List[Message]:
+_USERNAME_IN_HEADER_RE = re.compile(r"\(@([A-Za-z0-9_]{3,})\)")
+
+
+def build_profile_url(user_id: int, username: str | None = None) -> str:
+    """Builds a 1-click Telegram profile URL (prefers @username when available)."""
+    if username:
+        return f"https://t.me/{username.lstrip('@')}"
+    return f"tg://user?id={user_id}"
+
+
+def extract_username_from_header(msg: Message) -> str | None:
+    """Extracts @username from the first line of a relayed message header if present."""
+    raw = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    if not raw:
+        return None
+    first_line = raw.splitlines()[0]
+    match = _USERNAME_IN_HEADER_RE.search(first_line)
+    return match.group(1) if match else None
+
+
+def build_admin_keyboard(
+    user_id: int,
+    username: str | None = None,
+    *,
+    include_profile: bool = True,
+    include_publish: bool = True,
+) -> InlineKeyboardMarkup:
+    """Builds inline action buttons for relayed messages in the admin group."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if include_publish:
+        rows.append([
+            InlineKeyboardButton(text="📢 В канал", callback_data=f"adm:ch:{user_id}"),
+            InlineKeyboardButton(text="👥 В PRO", callback_data=f"adm:pro:{user_id}"),
+        ])
+    second_row: list[InlineKeyboardButton] = []
+    if include_profile:
+        second_row.append(
+            InlineKeyboardButton(text="👤 Профиль", url=build_profile_url(user_id, username))
+        )
+    second_row.extend([
+        InlineKeyboardButton(text="🔇 Мьют 2ч", callback_data=f"adm:mute:{user_id}"),
+        InlineKeyboardButton(text="🚫 Бан", callback_data=f"adm:ban:{user_id}"),
+    ])
+    rows.append(second_row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_confirm_keyboard(action: str, user_id: int) -> InlineKeyboardMarkup:
+    """Builds confirmation keyboard; publish actions offer anonymous vs author-name choice."""
+    if action in ("ch", "pro"):
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ Анонимно", callback_data=f"adm_ok:{action}_anon:{user_id}"),
+                    InlineKeyboardButton(text="👤 С именем", callback_data=f"adm_ok:{action}_named:{user_id}"),
+                ],
+                [
+                    InlineKeyboardButton(text="❌ Отмена", callback_data=f"adm_no:{user_id}"),
+                ],
+            ]
+        )
+    label = "✅ Мьют 2ч" if action == "mute" else "✅ Забанить"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=label, callback_data=f"adm_ok:{action}:{user_id}"),
+                InlineKeyboardButton(text="❌ Отмена", callback_data=f"adm_no:{user_id}"),
+            ]
+        ]
+    )
+
+
+async def safe_edit_reply_markup(
+    msg: Message,
+    user_id: int,
+    include_publish: bool = True,
+) -> None:
+    """Restores admin inline buttons on a message with privacy-restricted URL fallback."""
+    username = extract_username_from_header(msg)
+    try:
+        await msg.edit_reply_markup(
+            reply_markup=build_admin_keyboard(user_id, username, include_publish=include_publish)
+        )
+    except TelegramBadRequest as e:
+        if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
+            try:
+                await msg.edit_reply_markup(
+                    reply_markup=build_admin_keyboard(
+                        user_id, username, include_profile=False, include_publish=include_publish
+                    )
+                )
+            except TelegramBadRequest as inner_e:
+                if "message is not modified" not in str(inner_e).lower():
+                    logger.warning(f"[RELAY] Не удалось восстановить кнопки: {inner_e}")
+        elif "message is not modified" not in str(e).lower():
+            logger.warning(f"[RELAY] Не удалось восстановить кнопки: {e}")
+
+
+async def relay_content(
+    message: Message,
+    bot: Bot,
+    header_html: str = "",
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> List[Message]:
     """Forwards a single user message to the admin group with the relay header."""
     return await send_content_to_group(
         message=message,
         bot=bot,
         chat_id=ADMIN_GROUP_ID,
         prefix=header_html,
-        parse_mode="HTML"
+        parse_mode="HTML",
+        reply_markup=reply_markup,
     )
+
+
+async def send_relayed_with_keyboard(
+    message: Message,
+    bot: Bot,
+    header_html: str,
+    user: User,
+) -> List[Message]:
+    """Relays content with admin inline keyboard, dropping only the profile URL button on privacy restriction."""
+    markup = build_admin_keyboard(user.id, user.username)
+    try:
+        return await relay_content(message, bot, header_html=header_html, reply_markup=markup)
+    except TelegramBadRequest as e:
+        if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
+            logger.debug(f"[RELAY] Профиль user_id={user.id} скрыт настройками приватности — отправка без кнопки профиля")
+            fallback_markup = build_admin_keyboard(user.id, user.username, include_profile=False)
+            return await relay_content(message, bot, header_html=header_html, reply_markup=fallback_markup)
+        raise
 
 def create_input_media(
     msg: Message,
@@ -256,7 +424,26 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
         # 🔁 Пересланное сообщение
         elif message.forward_origin or message.forward_from_chat or message.forward_from:
             # Сначала шлем заголовок, т.к. forward не позволяет менять текст
-            intro = await bot.send_message(chat_id=ADMIN_GROUP_ID, text=header_html, parse_mode="HTML")
+            intro_markup = build_admin_keyboard(user.id, user.username, include_publish=False)
+            try:
+                intro = await bot.send_message(
+                    chat_id=ADMIN_GROUP_ID,
+                    text=header_html,
+                    parse_mode="HTML",
+                    reply_markup=intro_markup,
+                )
+            except TelegramBadRequest as e:
+                if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
+                    intro = await bot.send_message(
+                        chat_id=ADMIN_GROUP_ID,
+                        text=header_html,
+                        parse_mode="HTML",
+                        reply_markup=build_admin_keyboard(
+                            user.id, user.username, include_profile=False, include_publish=False
+                        ),
+                    )
+                else:
+                    raise
             forwarded = await bot.forward_message(
                 chat_id=ADMIN_GROUP_ID,
                 from_chat_id=message.chat.id,
@@ -268,7 +455,7 @@ async def handle_private_message(message: Message, bot: Bot, album: List[Message
 
         # 📦 Всё остальное (единичные сообщения)
         else:
-            sent_list = await relay_content(message, bot, header_html=header_html)
+            sent_list = await send_relayed_with_keyboard(message, bot, header_html=header_html, user=user)
             if sent_list:
                 for s_msg in sent_list:
                     save_mapping(s_msg.message_id, user.id, message.message_id)
@@ -364,6 +551,7 @@ async def handle_edited_private_message(message: Message, bot: Bot):
         or message.audio or message.voice or message.animation
     )
 
+    edit_markup = build_admin_keyboard(user.id, user.username)
     try:
         if has_caption_media:
             new_caption = build_edited_content(
@@ -372,12 +560,25 @@ async def handle_edited_private_message(message: Message, bot: Bot):
                 plain_body=message.caption or "",
                 limit=1024,
             )
-            await bot.edit_message_caption(
-                chat_id=ADMIN_GROUP_ID,
-                message_id=admin_msg_id,
-                caption=new_caption,
-                parse_mode="HTML"
-            )
+            try:
+                await bot.edit_message_caption(
+                    chat_id=ADMIN_GROUP_ID,
+                    message_id=admin_msg_id,
+                    caption=new_caption,
+                    parse_mode="HTML",
+                    reply_markup=edit_markup,
+                )
+            except TelegramBadRequest as e:
+                if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
+                    await bot.edit_message_caption(
+                        chat_id=ADMIN_GROUP_ID,
+                        message_id=admin_msg_id,
+                        caption=new_caption,
+                        parse_mode="HTML",
+                        reply_markup=build_admin_keyboard(user.id, user.username, include_profile=False),
+                    )
+                else:
+                    raise
         elif message.text:
             new_text = build_edited_content(
                 user=user,
@@ -385,12 +586,25 @@ async def handle_edited_private_message(message: Message, bot: Bot):
                 plain_body=message.text or "",
                 limit=4096,
             )
-            await bot.edit_message_text(
-                chat_id=ADMIN_GROUP_ID,
-                message_id=admin_msg_id,
-                text=new_text,
-                parse_mode="HTML"
-            )
+            try:
+                await bot.edit_message_text(
+                    chat_id=ADMIN_GROUP_ID,
+                    message_id=admin_msg_id,
+                    text=new_text,
+                    parse_mode="HTML",
+                    reply_markup=edit_markup,
+                )
+            except TelegramBadRequest as e:
+                if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
+                    await bot.edit_message_text(
+                        chat_id=ADMIN_GROUP_ID,
+                        message_id=admin_msg_id,
+                        text=new_text,
+                        parse_mode="HTML",
+                        reply_markup=build_admin_keyboard(user.id, user.username, include_profile=False),
+                    )
+                else:
+                    raise
         else:
             logger.warning(f"[RELAY] Не удалось обновить сообщение от {user.id}: нет text/caption")
             return
@@ -446,4 +660,260 @@ async def handle_admin_edit(message: Message, bot: Bot):
         logger.error(f"[RELAY] Ошибка Telegram при редактировании ответа: {e}")
     except Exception as e:
         logger.error(f"[RELAY] Ошибка редактирования ответа: {e}")
+
+
+def _can_publish_message(msg: Message) -> bool:
+    """Returns True if a relayed admin-group message contains publishable body text or media."""
+    has_media = bool(
+        getattr(msg, "photo", None)
+        or getattr(msg, "video", None)
+        or getattr(msg, "document", None)
+        or getattr(msg, "audio", None)
+        or getattr(msg, "voice", None)
+        or getattr(msg, "animation", None)
+        or getattr(msg, "sticker", None)
+        or getattr(msg, "video_note", None)
+    )
+    return has_media or bool(strip_relay_header_html(getattr(msg, "html_text", None) or "").strip())
+
+
+def _prepare_publish_html(msg: Message, *, with_author: bool) -> tuple[str, str]:
+    """Strips relay header/ID metadata and optionally appends a clean 'Автор: Имя' footer."""
+    raw_html = getattr(msg, "html_text", None) or ""
+    raw_plain = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    clean_html = strip_relay_header_html(raw_html)
+    clean_plain = html.unescape(re.sub(r"<[^>]+>", "", clean_html))
+
+    if with_author:
+        author_name = extract_relay_author_name(raw_html, raw_plain)
+        if author_name:
+            footer = f"Автор: {html.escape(author_name)}"
+            clean_html = f"{clean_html}\n\n{footer}" if clean_html.strip() else footer
+
+    return clean_html, clean_plain
+
+
+@router.callback_query(F.message.chat.id == ADMIN_GROUP_ID, F.data.startswith("adm:"))
+async def handle_admin_action_prompt(callback: CallbackQuery):
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3 or parts[1] not in {"ch", "pro", "mute", "ban"}:
+        await callback.answer("Некорректное действие", show_alert=True)
+        return
+    try:
+        user_id = int(parts[2])
+    except ValueError:
+        await callback.answer("Некорректный ID", show_alert=True)
+        return
+
+    action = parts[1]
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=build_confirm_keyboard(action, user_id)
+            )
+        except TelegramBadRequest as e:
+            if "message is not modified" not in str(e).lower():
+                logger.warning(f"[RELAY] Ошибка показа кнопок подтверждения: {e}")
+    await callback.answer("Подтвердите действие")
+
+
+@router.callback_query(F.message.chat.id == ADMIN_GROUP_ID, F.data.startswith("adm_no:"))
+async def handle_admin_action_cancel(callback: CallbackQuery):
+    parts = (callback.data or "").split(":")
+    if len(parts) != 2:
+        await callback.answer("Отменено")
+        return
+    try:
+        user_id = int(parts[1])
+    except ValueError:
+        await callback.answer("Отменено")
+        return
+
+    if callback.message:
+        await safe_edit_reply_markup(
+            callback.message,
+            user_id,
+            include_publish=_can_publish_message(callback.message),
+        )
+    await callback.answer("Отменено")
+
+
+@router.callback_query(F.message.chat.id == ADMIN_GROUP_ID, F.data.startswith("adm_ok:"))
+async def handle_admin_action_confirm(callback: CallbackQuery, bot: Bot):
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3:
+        await callback.answer("Некорректное действие", show_alert=True)
+        return
+    action = parts[1]
+    try:
+        user_id = int(parts[2])
+    except ValueError:
+        await callback.answer("Некорректный ID", show_alert=True)
+        return
+
+    valid_actions = {"ch_anon", "ch_named", "pro_anon", "pro_named", "mute", "ban"}
+    if action not in valid_actions:
+        await callback.answer("Неизвестное действие", show_alert=True)
+        return
+
+    msg = callback.message
+    actor = callback.from_user
+
+    try:
+        if action in {"ch_anon", "ch_named"}:
+            if not msg:
+                await callback.answer("Сообщение недоступно", show_alert=True)
+                return
+            with_author = action == "ch_named"
+            clean_html, _clean_plain = _prepare_publish_html(msg, with_author=with_author)
+            sent_messages = await send_content_to_group(
+                message=msg,
+                bot=bot,
+                chat_id=MEDPHYSPRO_CHANNEL_ID,
+                override_html=clean_html,
+            )
+            if not sent_messages:
+                await callback.answer("❌ Не удалось опубликовать", show_alert=True)
+                return
+
+            post_links = ", ".join(
+                f'<a href="{make_channel_post_link(MEDPHYSPRO_CHANNEL_ID, m.message_id, MEDPHYSPRO_CHANNEL_USERNAME)}">ID {m.message_id}</a>'
+                for m in sent_messages
+            )
+            mode_label = "с именем автора" if with_author else "анонимно"
+            if LOG_CHANNEL_ID != -1:
+                await bot.send_message(
+                    chat_id=LOG_CHANNEL_ID,
+                    text=(
+                        f"📢 <b>Опубликовано в канал по кнопке ({mode_label})</b>\n"
+                        f"📨 Сообщения: {post_links}\n"
+                        f"👤 Админ: {format_user_html(actor)}"
+                    ),
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            await msg.reply(
+                f"📢 Опубликовано в канал ({mode_label}): {post_links}\n👤 {format_user_html(actor)}",
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+            await safe_edit_reply_markup(msg, user_id, include_publish=True)
+            await callback.answer("✅ Опубликовано в канал!")
+
+        elif action in {"pro_anon", "pro_named"}:
+            if not msg:
+                await callback.answer("Сообщение недоступно", show_alert=True)
+                return
+            with_author = action == "pro_named"
+            clean_html, clean_plain = _prepare_publish_html(msg, with_author=with_author)
+            tid = resolve_topic_id_by_text(clean_plain)
+            if tid is None and MEDPHYSPRO_GROUP_TOPIC_ID and int(MEDPHYSPRO_GROUP_TOPIC_ID) > 0:
+                tid = MEDPHYSPRO_GROUP_TOPIC_ID
+            sent_messages = await send_content_to_group(
+                message=msg,
+                bot=bot,
+                chat_id=MEDPHYSPRO_GROUP_ID,
+                thread_id=tid,
+                override_html=clean_html,
+            )
+            if not sent_messages:
+                await callback.answer("❌ Не удалось отправить в PRO-группу", show_alert=True)
+                return
+
+            post_links = ", ".join(
+                f'<a href="{make_group_post_link(MEDPHYSPRO_GROUP_ID, m.message_id)}">ID {m.message_id}</a>'
+                for m in sent_messages
+            )
+            mode_label = "с именем автора" if with_author else "анонимно"
+            if LOG_CHANNEL_ID != -1:
+                await bot.send_message(
+                    chat_id=LOG_CHANNEL_ID,
+                    text=(
+                        f"📤 <b>Отправлено в PRO-группу по кнопке ({mode_label})</b>\n"
+                        f"🧵 thread_id: <code>{tid}</code>\n"
+                        f"📨 Сообщения: {post_links}\n"
+                        f"👤 Админ: {format_user_html(actor)}"
+                    ),
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            await msg.reply(
+                f"📤 Отправлено в PRO-группу ({mode_label}): {post_links}\n👤 {format_user_html(actor)}",
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+            await safe_edit_reply_markup(msg, user_id, include_publish=True)
+            await callback.answer("✅ Отправлено в PRO-группу!")
+
+        elif action == "mute":
+            muted_until = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+            human_until = format_dt_human(muted_until)
+            reason = "Быстрый мут из админ-чата"
+            mute_user(user_id, muted_until=muted_until, reason=reason)
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"🔇 Вы были временно замьючены до <b>{human_until}</b> (на <code>2h</code>).\n"
+                    f"📝 Причина: <i>{html.escape(reason)}</i>",
+                    parse_mode="HTML",
+                )
+            except Exception as exc:
+                logger.warning(f"[RELAY] Не удалось уведомить о муте user_id={user_id}: {exc}")
+            await log_moderation_action(
+                bot,
+                "🔇 <b>Пользователь замьючен (кнопка)</b>",
+                user_id,
+                actor,
+                [
+                    f"⏳ До: <b>{human_until}</b> (<code>2h</code>)",
+                    f"📝 Причина: <i>{html.escape(reason)}</i>",
+                ],
+            )
+            if msg:
+                await msg.reply(
+                    f'🔇 Пользователь <a href="tg://user?id={user_id}">{user_id}</a> замьючен на 2ч '
+                    f"(до <b>{human_until}</b>) — {format_user_html(actor)}",
+                    parse_mode="HTML",
+                )
+                await safe_edit_reply_markup(msg, user_id, include_publish=_can_publish_message(msg))
+            await callback.answer("🔇 Замьючен на 2ч")
+
+        elif action == "ban":
+            banned_at = datetime.now(timezone.utc).isoformat()
+            human_banned_at = format_dt_human(banned_at)
+            reason = "Быстрый бан из админ-чата"
+            ban_user(user_id, banned_at=banned_at, reason=reason)
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"🚫 Вы были заблокированы ({human_banned_at}).\n"
+                    f"📝 Причина: <i>{html.escape(reason)}</i>",
+                    parse_mode="HTML",
+                )
+            except Exception as exc:
+                logger.warning(f"[RELAY] Не удалось уведомить о бане user_id={user_id}: {exc}")
+            await log_moderation_action(
+                bot,
+                "🚫 <b>Пользователь заблокирован (кнопка)</b>",
+                user_id,
+                actor,
+                [
+                    f"🕒 Время: <b>{human_banned_at}</b>",
+                    f"📝 Причина: <i>{html.escape(reason)}</i>",
+                ],
+            )
+            if msg:
+                await msg.reply(
+                    f'🚫 Пользователь <a href="tg://user?id={user_id}">{user_id}</a> заблокирован '
+                    f"— {format_user_html(actor)}",
+                    parse_mode="HTML",
+                )
+                await safe_edit_reply_markup(msg, user_id, include_publish=_can_publish_message(msg))
+            await callback.answer("🚫 Заблокирован")
+
+    except Exception as exc:
+        logger.error(f"[RELAY] Ошибка обработки callback {callback.data}: {exc}")
+        if msg:
+            await safe_edit_reply_markup(msg, user_id, include_publish=_can_publish_message(msg))
+        await callback.answer("⚠️ Произошла ошибка", show_alert=True)
 

@@ -4,7 +4,17 @@ import html
 import re
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message, MessageEntity, LinkPreviewOptions, InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio, InputMediaAnimation
+from aiogram.types import (
+    InlineKeyboardMarkup,
+    InputMediaAnimation,
+    InputMediaAudio,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
+    LinkPreviewOptions,
+    Message,
+    MessageEntity,
+)
 from aiogram.client.default import Default
 from utils.logger import get_logger
 
@@ -102,6 +112,44 @@ def split_text_safe(text: str, limit: int, is_html: bool = False) -> list[str]:
     plain = html.unescape(re.sub(r"<[^>]+>", "", text))
     return [html.escape(part) for part in _split_plain_utf16(plain, limit)]
 
+
+_RELAY_HEADER_RE = re.compile(
+    r"^(?:📨|✏️)\s+.*?\nID:\s*\n?<code>\d+</code>(?:\n{1,3}|$)",
+    re.DOTALL,
+)
+_RELAY_AUTHOR_HTML_RE = re.compile(
+    r'^(?:📨|✏️)\s+(?:<b>)?<a href="tg://user\?id=\d+">([^<]+)</a>',
+    re.DOTALL,
+)
+_RELAY_AUTHOR_PLAIN_RE = re.compile(
+    r"^(?:📨|✏️)\s+(?:Сообщение от\s+)?([^\n@]+?)(?:\s+\(@[A-Za-z0-9_]+\))?(?:\s+\(отредактировано\))?$"
+)
+
+
+def strip_relay_header_html(html_text: str) -> str:
+    """Strips the admin-group relay header so relayed content can be published without sender metadata."""
+    if not html_text:
+        return ""
+    return _RELAY_HEADER_RE.sub("", html_text, count=1)
+
+
+def extract_relay_author_name(html_text: str, plain_text: str = "") -> str | None:
+    """Extracts the author's display name (without ID or @username) from the relay header."""
+    if html_text:
+        match = _RELAY_AUTHOR_HTML_RE.match(html_text)
+        if match:
+            name = html.unescape(match.group(1)).strip()
+            if name:
+                return name
+    if plain_text:
+        first_line = plain_text.splitlines()[0].strip()
+        match = _RELAY_AUTHOR_PLAIN_RE.match(first_line)
+        if match:
+            name = match.group(1).strip()
+            if name:
+                return name
+    return None
+
 def slice_entities(entities: list[MessageEntity] | None, start: int, end: int) -> list[MessageEntity]:
     """Пересчитывает entities для куска текста [start, end)."""
     new_entities = []
@@ -166,6 +214,8 @@ async def send_content_to_group(
     thread_id: int | None = None,
     parse_mode: str | None = "HTML",
     disable_web_page_preview: bool = False,
+    override_html: str | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> list[Message]:
     """
     Универсальная пересылка сообщений в группу.
@@ -186,8 +236,15 @@ async def send_content_to_group(
             kwargs["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
         return kwargs
 
+    def add_markup(kwargs: dict, include: bool = True):
+        if include and reply_markup is not None:
+            kwargs["reply_markup"] = reply_markup
+        return kwargs
+
     raw_content = ""
-    if parse_mode == "HTML":
+    if override_html is not None:
+        raw_content = override_html
+    elif parse_mode == "HTML":
         # Используем встроенный метод aiogram для получения HTML-разметки
         # Он корректно обрабатывает и text, и caption.
         raw_content = message.html_text or ""
@@ -214,11 +271,14 @@ async def send_content_to_group(
     has_media = bool(message.photo or message.video or message.document or message.audio or message.voice or message.animation or message.sticker or message.video_note)
 
     base_text_len = visible_html_utf16_len(base_text) if parse_mode == "HTML" else utf16_len(base_text)
+    # Privacy guard: copy_message with empty caption keeps the source caption (which may contain the relay header).
+    skip_copy_for_empty_override = override_html is not None and has_media and not base_text
 
     try:
         # Добавлено: Проверка на альбом (media group)
-        if message.media_group_id:
+        if message.media_group_id and not skip_copy_for_empty_override:
             logger.info(f"[SENDER] Обнаружен альбом: media_group_id={message.media_group_id}")
+            need_extra = bool(suffix and (base_text_len > MAX_CAPTION or not base_text.endswith(suffix)))
             # Используем copy_message для чистой отправки без плашки Forwarded
             sent = await bot.copy_message(
                 chat_id=chat_id,
@@ -227,19 +287,23 @@ async def send_content_to_group(
                 caption=base_text if base_text_len <= MAX_CAPTION else None,
                 caption_entities=entities if base_text_len <= MAX_CAPTION and not parse_mode else None,
                 parse_mode=parse_mode if base_text_len <= MAX_CAPTION else None,
-                **add_thread({})
+                **add_markup(add_thread({}), include=not need_extra),
             )
             sent_messages.append(sent)
-            if suffix and (base_text_len > MAX_CAPTION or not base_text.endswith(suffix)):
-                extra = await bot.send_message(chat_id=chat_id, text=suffix, **add_text_kwargs({}))
+            if need_extra:
+                extra = await bot.send_message(
+                    chat_id=chat_id,
+                    text=suffix,
+                    **add_markup(add_text_kwargs({})),
+                )
                 sent_messages.append(extra)
             return sent_messages
 
         # Оптимизированная отправка для коротких сообщений
         # ВАЖНО: используем видимую длину в UTF-16 для проверки лимитов Telegram
         limit = MAX_CAPTION if has_media else MAX_TEXT
-        
-        if base_text_len <= limit and not message.poll and not message.media_group_id:
+
+        if base_text_len <= limit and not message.poll and not message.media_group_id and not skip_copy_for_empty_override:
             # Для медиа: используем copy_message с caption_entities
             if has_media:
                 sent = await bot.copy_message(
@@ -249,12 +313,12 @@ async def send_content_to_group(
                     caption=base_text,
                     caption_entities=entities,
                     parse_mode=parse_mode, # Здесь должен быть None, чтобы работали entities
-                    **add_thread({})
+                    **add_markup(add_thread({})),
                 )
                 sent_messages.append(sent)
                 logger.info("[SENDER] Использован copy_message (media)")
                 return sent_messages
-            
+
             # Для текста: copy_message не может менять текст, используем send_message
             elif message.text:
                 sent = await bot.send_message(
@@ -262,13 +326,15 @@ async def send_content_to_group(
                     text=base_text,
                     entities=entities,
                     parse_mode=parse_mode,
-                    **add_text_kwargs({})
+                    **add_markup(add_text_kwargs({})),
                 )
                 sent_messages.append(sent)
                 logger.info("[SENDER] Использован send_message (text)")
                 return sent_messages
 
     except TelegramBadRequest as e:
+        if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
+            raise
         logger.warning(f"[SENDER] copy_message failed: {e}, fallback на manual")
 
     # Manual для длинных или специальных
@@ -276,57 +342,58 @@ async def send_content_to_group(
         if has_media:
             parts = split_text_safe(base_text, MAX_CAPTION, is_html=(parse_mode == "HTML"))
             for idx, chunk in enumerate(parts):
+                is_last = idx == len(parts) - 1
                 chunk_entities = slice_entities(entities, idx * MAX_CAPTION, (idx + 1) * MAX_CAPTION)
                 kwargs = add_thread({
-                    "caption": chunk,
-                    "caption_entities": chunk_entities if not parse_mode else None,
-                    "parse_mode": parse_mode
+                    "caption": chunk if chunk else None,
+                    "caption_entities": (chunk_entities if not parse_mode else None) if chunk else None,
+                    "parse_mode": parse_mode if chunk else None,
                 })
 
                 if idx == 0:
                     if message.photo:
-                        sent = await bot.send_photo(chat_id=chat_id, photo=message.photo[-1].file_id, **kwargs)
+                        sent = await bot.send_photo(chat_id=chat_id, photo=message.photo[-1].file_id, **add_markup(kwargs, include=is_last))
                     elif message.video:
-                        sent = await bot.send_video(chat_id=chat_id, video=message.video.file_id, **kwargs)
+                        sent = await bot.send_video(chat_id=chat_id, video=message.video.file_id, **add_markup(kwargs, include=is_last))
                     elif message.document:
-                        sent = await bot.send_document(chat_id=chat_id, document=message.document.file_id, **kwargs)
+                        sent = await bot.send_document(chat_id=chat_id, document=message.document.file_id, **add_markup(kwargs, include=is_last))
                     elif message.audio:
-                        sent = await bot.send_audio(chat_id=chat_id, audio=message.audio.file_id, **kwargs)
+                        sent = await bot.send_audio(chat_id=chat_id, audio=message.audio.file_id, **add_markup(kwargs, include=is_last))
                     elif message.voice:
-                        sent = await bot.send_voice(chat_id=chat_id, voice=message.voice.file_id, **kwargs)
+                        sent = await bot.send_voice(chat_id=chat_id, voice=message.voice.file_id, **add_markup(kwargs, include=is_last))
                     elif message.animation:
-                        sent = await bot.send_animation(chat_id=chat_id, animation=message.animation.file_id, **kwargs)
+                        sent = await bot.send_animation(chat_id=chat_id, animation=message.animation.file_id, **add_markup(kwargs, include=is_last))
                     elif message.sticker:
-                        sent = await bot.send_sticker(chat_id=chat_id, sticker=message.sticker.file_id, **add_thread({}))
+                        sent = await bot.send_sticker(chat_id=chat_id, sticker=message.sticker.file_id, **add_markup(add_thread({}), include=(is_last and not chunk)))
                         if chunk:  # Suffix/text отдельно, если есть
                             extra = await bot.send_message(
                                 chat_id=chat_id,
                                 text=chunk,
                                 entities=chunk_entities,
                                 parse_mode=parse_mode,
-                                **add_text_kwargs({})
+                                **add_markup(add_text_kwargs({}), include=is_last),
                             )
                             sent_messages.append(extra)
                     elif message.video_note:
-                        sent = await bot.send_video_note(chat_id=chat_id, video_note=message.video_note.file_id, **add_thread({}))
+                        sent = await bot.send_video_note(chat_id=chat_id, video_note=message.video_note.file_id, **add_markup(add_thread({}), include=(is_last and not chunk)))
                         if chunk:
                             extra = await bot.send_message(
                                 chat_id=chat_id,
                                 text=chunk,
                                 entities=chunk_entities,
                                 parse_mode=parse_mode,
-                                **add_text_kwargs({})
+                                **add_markup(add_text_kwargs({}), include=is_last),
                             )
                             sent_messages.append(extra)
                     else:
                         sent = None
                 else:
                     sent = await bot.send_message(
-                        chat_id=chat_id, 
-                        text=chunk, 
-                        entities=chunk_entities, 
+                        chat_id=chat_id,
+                        text=chunk,
+                        entities=chunk_entities,
                         parse_mode=parse_mode,
-                        **add_text_kwargs({})
+                        **add_markup(add_text_kwargs({}), include=is_last),
                     )
 
                 if sent:
@@ -335,13 +402,14 @@ async def send_content_to_group(
         elif message.text:
             parts = split_text_safe(base_text, MAX_TEXT, is_html=(parse_mode == "HTML"))
             for idx, chunk in enumerate(parts):
+                is_last = idx == len(parts) - 1
                 chunk_entities = slice_entities(entities, idx * MAX_TEXT, (idx + 1) * MAX_TEXT)
                 sent = await bot.send_message(
                     chat_id=chat_id,
                     text=chunk,
                     entities=chunk_entities if not parse_mode else None,
                     parse_mode=parse_mode,
-                    **add_text_kwargs({})
+                    **add_markup(add_text_kwargs({}), include=is_last),
                 )
                 sent_messages.append(sent)
 
@@ -354,11 +422,12 @@ async def send_content_to_group(
                 is_anonymous=message.poll.is_anonymous,
                 type=message.poll.type,
                 allows_multiple_answers=message.poll.allows_multiple_answers,
-                **add_thread({})
+                **add_markup(add_thread({})),
             )
             sent_messages.append(sent)
 
         else:  # Fallback для других (location, contact, etc.)
+            need_extra = bool(suffix and not base_text.endswith(suffix))
             sent = await bot.copy_message(
                 chat_id=chat_id,
                 from_chat_id=message.chat.id,
@@ -366,17 +435,21 @@ async def send_content_to_group(
                 caption=base_text,
                 caption_entities=entities if not parse_mode else None,
                 parse_mode=parse_mode,
-                **add_thread({})
+                **add_markup(add_thread({}), include=not need_extra),
             )
             sent_messages.append(sent)
-            if suffix and not base_text.endswith(suffix): # Если суффикс еще не там
+            if need_extra: # Если суффикс еще не там
                 extra = await bot.send_message(
                     chat_id=chat_id,
                     text=suffix,
-                    **add_text_kwargs({})
+                    **add_markup(add_text_kwargs({})),
                 )
                 sent_messages.append(extra)
 
+    except TelegramBadRequest as e:
+        if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
+            raise
+        logger.error(f"[SENDER] Manual send failed: {e}")
     except Exception as e:
         logger.error(f"[SENDER] Manual send failed: {e}")
 

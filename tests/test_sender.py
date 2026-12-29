@@ -142,3 +142,64 @@ async def test_handle_edited_news_disables_link_preview(monkeypatch):
     kwargs = bot.edit_message_text.call_args[1]
     assert kwargs["message_id"] == 777
     assert kwargs["link_preview_options"] == LinkPreviewOptions(is_disabled=True)
+
+
+def test_strip_relay_header_and_extract_author_name():
+    from utils.sender import extract_relay_author_name, strip_relay_header_html
+
+    new_html = '📨 <b><a href="tg://user?id=123">Иван &amp; Ко</a></b> (@ivan_u)\nID: <code>123</code>\n\nТекст <b>поста</b> #дозиметрия'
+    assert strip_relay_header_html(new_html) == "Текст <b>поста</b> #дозиметрия"
+    assert extract_relay_author_name(new_html) == "Иван & Ко"
+
+    edited_html = '✏️ <b><a href="tg://user?id=456">Мария</a></b> <i>(отредактировано)</i>\nID: <code>456</code>\n\nОбновлено'
+    assert strip_relay_header_html(edited_html) == "Обновлено"
+    assert extract_relay_author_name(edited_html) == "Мария"
+
+    empty_after = '📨 <b><a href="tg://user?id=123">Анна</a></b>\nID: <code>123</code>'
+    assert strip_relay_header_html(empty_after) == ""
+    assert extract_relay_author_name(empty_after) == "Анна"
+
+    plain_post = "Обычный пост без шапки"
+    assert strip_relay_header_html(plain_post) == plain_post
+    assert extract_relay_author_name(plain_post, "📨 Сообщение от Пётр (@petr)") == "Пётр"
+
+
+@pytest.mark.asyncio
+async def test_send_content_empty_override_skips_copy_message():
+    from aiogram.types import PhotoSize
+
+    bot = AsyncMock(spec=Bot)
+    bot.send_photo = AsyncMock(return_value=MagicMock(spec=Message, message_id=999))
+
+    msg = MagicMock(
+        spec=Message,
+        chat=Chat(id=-1001, type="supergroup"),
+        message_id=50,
+        content_type="photo",
+        photo=[MagicMock(spec=PhotoSize, file_id="fid_photo")],
+        video=None,
+        document=None,
+        audio=None,
+        voice=None,
+        animation=None,
+        sticker=None,
+        video_note=None,
+        poll=None,
+        media_group_id=None,
+        html_text='📨 <b><a href="tg://user?id=1">Автор</a></b>\nID: <code>1</code>',
+    )
+
+    sent = await send_content_to_group(
+        message=msg,
+        bot=bot,
+        chat_id=-1002,
+        override_html="",
+    )
+
+    # Must NOT use copy_message (which would keep the relay header caption!)
+    bot.copy_message.assert_not_called()
+    bot.send_photo.assert_called_once()
+    kwargs = bot.send_photo.call_args[1]
+    assert kwargs["caption"] is None
+    assert "reply_markup" not in kwargs
+    assert len(sent) == 1

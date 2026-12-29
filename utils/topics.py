@@ -22,13 +22,12 @@ TOPIC_KEYWORDS = {
 
 logger = get_logger("topics")
 
-def resolve_topic_id_by_keywords(message: Message) -> int | None:
+def resolve_topic_id_by_text(text: str) -> int | None:
     """
-    Возвращает thread_id по ключевым словам.
+    Возвращает thread_id по ключевым словам в тексте.
     Если ключевых слов нет → возвращает None (значит, уйдёт в General).
     """
-    text = (message.text or "") + (message.caption or "")
-    lowered_text = text.lower()
+    lowered_text = (text or "").lower()
 
     for thread_id, keywords in TOPIC_KEYWORDS.items():
         for keyword in keywords:
@@ -38,4 +37,15 @@ def resolve_topic_id_by_keywords(message: Message) -> int | None:
 
     logger.info("[TOPIC] Ключевых слов не найдено → отправляем в General (thread_id=None)")
     return None
+
+
+def resolve_topic_id_by_keywords(message: Message, text_override: str | None = None) -> int | None:
+    """
+    Возвращает thread_id по ключевым словам из сообщения (или text_override, если передан).
+    Если ключевых слов нет → возвращает None (значит, уйдёт в General).
+    """
+    if text_override is not None:
+        return resolve_topic_id_by_text(text_override)
+    text = (message.text or "") + (message.caption or "")
+    return resolve_topic_id_by_text(text)
 
